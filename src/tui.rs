@@ -467,6 +467,15 @@ struct Edit {
     text: String,
     cursor: usize,
 }
+fn paste_key(key: KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && ((key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            && matches!(key.code, KeyCode::Char('v' | 'V' | 'м' | 'М')))
+            || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::SHIFT)))
+}
 impl Edit {
     fn set(&mut self, text: String) {
         self.cursor = text.len();
@@ -546,6 +555,14 @@ struct Frame {
     providers: Vec<(usize, bool)>,
 }
 impl Frame {
+    fn hit(&self, column: u16, row: u16) -> Option<Action> {
+        let x = column.saturating_sub(1) as usize;
+        self.hits
+            .iter()
+            .rev()
+            .find(|hit| hit.row == row as usize && x >= hit.x && x < hit.x + hit.width)
+            .map(|hit| hit.action)
+    }
     fn new(width: usize, focus: Action) -> Self {
         Self {
             lines: vec![],
@@ -820,8 +837,36 @@ impl Ui {
         match (self.view, self.focus) {
             (View::Conversations, Action::Search) => Some(&mut self.query),
             (View::Providers | View::Pick, Action::Search) => Some(&mut self.provider_query),
-            (View::Add, Action::Field(i)) => self.fields.get_mut(i),
+            (View::Add, Action::Field(i))
+                if i < 2 || self.authentication != Authentication::None =>
+            {
+                self.fields.get_mut(i)
+            }
             _ => None,
+        }
+    }
+    fn paste(&mut self, text: &str) {
+        if matches!(
+            self.view,
+            View::Conversations | View::Providers | View::Pick
+        ) {
+            self.focus = Action::Search;
+        }
+        if let Some(edit) = self.editor() {
+            edit.insert(text);
+            self.status.clear();
+        }
+    }
+    fn paste_clipboard(&mut self) {
+        if matches!(
+            self.view,
+            View::Conversations | View::Providers | View::Pick
+        ) || self.editor().is_some()
+        {
+            match crate::platform::clipboard_text() {
+                Ok(text) => self.paste(&text),
+                Err(error) => self.fail(format!("Cannot paste: {error}")),
+            }
         }
     }
     fn footer(&self) -> &'static str {
@@ -1481,26 +1526,21 @@ pub fn run(settings: Settings) -> Result<()> {
         match event {
             Event::Resize(_, _) => continue,
             Event::Paste(text) => {
-                if matches!(ui.view, View::Conversations | View::Providers | View::Pick) {
-                    ui.focus = Action::Search;
-                }
-                if let Some(edit) = ui.editor() {
-                    edit.insert(text.trim());
-                    ui.status.clear();
-                }
+                ui.paste(&text);
                 continue;
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let x = mouse.column.saturating_sub(1) as usize;
-                    action = frame
-                        .hits
-                        .iter()
-                        .rev()
-                        .find(|hit| {
-                            hit.row == mouse.row as usize && x >= hit.x && x < hit.x + hit.width
-                        })
-                        .map(|hit| hit.action);
+                    action = frame.hit(mouse.column, mouse.row);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    if let Some(target @ (Action::Field(_) | Action::Search)) =
+                        frame.hit(mouse.column, mouse.row)
+                    {
+                        ui.focus = target;
+                    }
+                    ui.paste_clipboard();
+                    continue;
                 }
                 MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                     let down = mouse.kind == MouseEventKind::ScrollDown;
@@ -1518,6 +1558,10 @@ pub fn run(settings: Settings) -> Result<()> {
                 _ => {}
             },
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                if paste_key(key) {
+                    ui.paste_clipboard();
+                    continue;
+                }
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('c' | 'C'))
                 {
@@ -1654,6 +1698,89 @@ pub fn run(settings: Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paste_shortcuts_preserve_plain_typing_and_ignore_altgr_and_key_release() {
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyModifiers::SUPER,
+        ] {
+            for c in ['v', 'V', 'м', 'М'] {
+                assert!(paste_key(KeyEvent::new(KeyCode::Char(c), modifiers)));
+            }
+        }
+        assert!(paste_key(KeyEvent::new(
+            KeyCode::Insert,
+            KeyModifiers::SHIFT
+        )));
+        assert!(!paste_key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        )));
+        assert!(!paste_key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )));
+        assert!(!paste_key(KeyEvent::new_with_kind(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        )));
+    }
+    #[test]
+    fn paste_reaches_each_search_and_form_field_without_changing_other_fields() {
+        let settings = Settings {
+            home: Default::default(),
+            database: Default::default(),
+            providers: vec!["openai".into()],
+            raw: b"model_provider = \"openai\"".to_vec(),
+            new_provider: None,
+            update_default: true,
+        };
+        let mut ui = Ui::new(settings);
+        for view in [View::Conversations, View::Providers, View::Pick] {
+            ui.view = view;
+            ui.focus = Action::List;
+            ui.query.set(String::new());
+            ui.provider_query.set(String::new());
+            ui.paste(" Ж😀\r\n\t\0 ");
+            assert_eq!(ui.focus, Action::Search);
+            assert_eq!(ui.editor().unwrap().text, " Ж😀 ");
+        }
+        ui.view = View::Add;
+        for authentication in [Authentication::ApiKey, Authentication::Environment] {
+            ui.authentication = authentication;
+            for field in 0..3 {
+                for edit in &mut ui.fields {
+                    edit.set("AB".into());
+                    edit.cursor = 1;
+                }
+                ui.focus = Action::Field(field);
+                ui.paste(" Ж😀\r\n\t\0 ");
+                for (i, edit) in ui.fields.iter().enumerate() {
+                    assert_eq!(edit.text, if i == field { "A Ж😀 B" } else { "AB" });
+                }
+                let frame = ui.render(80, 30);
+                let hit = frame
+                    .hits
+                    .iter()
+                    .find(|hit| hit.action == Action::Field(field))
+                    .unwrap();
+                assert_eq!(
+                    frame.hit((hit.x + 1) as u16, hit.row as u16),
+                    Some(Action::Field(field))
+                );
+            }
+        }
+        ui.authentication = Authentication::None;
+        ui.focus = Action::Field(2);
+        let secret = ui.fields[2].text.clone();
+        ui.paste("hidden");
+        assert_eq!(ui.fields[2].text, secret);
+        ui.focus = Action::Save;
+        ui.paste("button");
+        assert_eq!(ui.fields[2].text, secret);
+    }
     fn provider_is_current(frame: &Frame, name: &str) -> bool {
         frame.providers.iter().any(|&(row, current)| {
             current

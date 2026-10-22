@@ -6,6 +6,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn clipboard_text() -> Result<String> {
+    let output = std::process::Command::new("/usr/bin/pbpaste")
+        .env("LC_CTYPE", "UTF-8")
+        .output()?;
+    if !output.status.success() {
+        return Err("macOS clipboard is unavailable".into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
 pub fn codex_pids() -> Result<Vec<u32>> {
     // libproc reports a PID count here, but takes bytes for the second argument.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };

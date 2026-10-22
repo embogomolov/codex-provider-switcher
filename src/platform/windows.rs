@@ -4,6 +4,53 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn clipboard_text() -> Result<String> {
+    use windows_sys::Win32::System::{
+        DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+        Ole::CF_UNICODETEXT,
+    };
+    unsafe {
+        for attempt in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                break;
+            }
+            if attempt == 4 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result = (|| -> Result<String> {
+            if IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) == 0 {
+                return Ok(String::new());
+            }
+            let handle = GetClipboardData(u32::from(CF_UNICODETEXT));
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let size = GlobalSize(handle);
+            if size < 2 || size > isize::MAX as usize {
+                return Err("Invalid clipboard text size".into());
+            }
+            let pointer = GlobalLock(handle);
+            if pointer.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let text = std::slice::from_raw_parts(pointer.cast::<u16>(), size / 2);
+            let result = match text.iter().position(|&c| c == 0) {
+                Some(end) => String::from_utf16(&text[..end]).map_err(Into::into),
+                None => Err("Clipboard text is not terminated".into()),
+            };
+            GlobalUnlock(handle);
+            result
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
 pub fn codex_pids() -> Result<Vec<u32>> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE},
