@@ -124,12 +124,81 @@ pub fn volume(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub fn is_sparse(file: &File) -> Result<bool> {
+    let metadata = file.metadata()?;
+    Ok(metadata.blocks() * 512 < metadata.len())
+}
+
+pub fn sparse(_file: &File, _enabled: bool) -> Result<()> {
+    Ok(())
+}
+
+pub fn allocated_bytes(path: &Path) -> Result<u64> {
+    Ok(fs::metadata(path)?.blocks() * 512)
+}
+
+pub fn discard(file: &File, begin: u64, end: u64) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let block = allocation_unit(file)?;
+    let begin = begin.div_ceil(block) * block;
+    let end = end / block * block;
+    if begin >= end {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Range {
+        flags: u32,
+        reserved: u32,
+        offset: i64,
+        length: i64,
+    }
+    let range = Range {
+        flags: 0,
+        reserved: 0,
+        offset: begin.try_into()?,
+        length: (end - begin).try_into()?,
+    };
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &range) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub fn allocation_unit(file: &File) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let block = u64::from(unsafe { stats.assume_init() }.f_bsize);
+    if block == 0 {
+        return Err("Empty filesystem allocation unit".into());
+    }
+    Ok(block)
+}
+
 pub fn available_space(path: &Path) -> Result<u64> {
     let stats = filesystem(path)?;
     stats
         .f_bavail
         .checked_mul(u64::from(stats.f_bsize))
         .ok_or_else(|| "Filesystem capacity overflow".into())
+}
+
+pub fn space_diagnostics(path: &Path) -> serde_json::Value {
+    match filesystem(path) {
+        Ok(stats) => serde_json::json!({
+            "api":"statfs","block_size":stats.f_bsize,
+            "available_blocks":stats.f_bavail,"free_blocks":stats.f_bfree,"total_blocks":stats.f_blocks,
+            "mount_path":String::from_utf8_lossy(nul_bytes(&stats.f_mntonname.map(|c|c as u8))),
+        }),
+        Err(error) => serde_json::json!({"api":"statfs","error":error.to_string()}),
+    }
+}
+
+pub fn process_diagnostics() -> serde_json::Value {
+    serde_json::json!({"uid":unsafe {libc::getuid()},"effective_uid":unsafe {libc::geteuid()},
+        "gid":unsafe {libc::getgid()},"effective_gid":unsafe {libc::getegid()}})
 }
 
 pub fn replace(src: &Path, dst: &Path) -> Result<()> {

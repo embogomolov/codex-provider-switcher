@@ -28,8 +28,7 @@ Click conversations, providers and actions with the mouse, or use the keyboard:
 Each conversation shows its provider. Forks have separate rows marked `Fork` and
 can be switched independently. A selection includes its subagents and edited
 histories, preserves message content, and leaves unselected conversations and the
-default for new conversations on their current providers. Shared history pointers
-are kept consistent when referenced files change length.
+default for new conversations on their current providers.
 
 Tab opens Providers. Choose Add provider and enter a name, a Responses API base
 URL and your API key. Use as default selects the provider for new conversations.
@@ -63,7 +62,5 @@ Requires Rust 1.96+, MSVC tools on Windows or Xcode command-line tools on macOS.
 cargo build --locked --release
 cargo test --locked
 ```
-
-Distribute the executable from `target/release`.
 
 License: [MIT](LICENSE).

@@ -1,6 +1,6 @@
 use crate::engine::Result;
+pub use crate::platform::replace;
 use crate::platform::{self, stamp_file};
-pub use crate::platform::{available_space, replace};
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};

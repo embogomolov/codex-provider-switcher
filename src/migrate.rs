@@ -2,6 +2,7 @@ use crate::{
     app::{self, Catalog, Header, Row, Settings, Stamp},
     engine::{self, Base, Patch, Result},
 };
+#[cfg(test)]
 use memchr::{memchr, memrchr};
 use rayon::prelude::*;
 use rusqlite::{Connection, params, params_from_iter};
@@ -30,6 +31,8 @@ pub struct PlanFile {
     #[serde(default)]
     pub inplace: bool,
     #[serde(default)]
+    pub bounded: bool,
+    #[serde(default)]
     pub temp: String,
     #[serde(default)]
     pub original: String,
@@ -41,7 +44,7 @@ pub struct PlanFile {
     shifts: Vec<i64>,
 }
 impl PlanFile {
-    fn map_init(&mut self) -> Result<()> {
+    pub(crate) fn map_init(&mut self) -> Result<()> {
         self.patches.sort_by_key(|p| p.start);
         self.ends.clear();
         self.shifts.clear();
@@ -62,7 +65,7 @@ impl PlanFile {
         }
         Ok(())
     }
-    fn map(&self, offset: u64) -> Result<u64> {
+    pub(crate) fn map(&self, offset: u64) -> Result<u64> {
         if offset > self.stamp.size {
             return Err("Offset outside rollout".into());
         }
@@ -97,11 +100,14 @@ struct Journal {
     config_new: Vec<u8>,
     #[serde(default)]
     committed: bool,
+    #[serde(default)]
+    restored: bool,
 }
 fn ordinal_regex() -> &'static regex::bytes::Regex {
     static R: OnceLock<regex::bytes::Regex> = OnceLock::new();
     R.get_or_init(|| regex::bytes::Regex::new(r#""ordinal"\s*:\s*(\d+)"#).unwrap())
 }
+#[cfg(test)]
 fn boundary(raw: &[u8], offset: usize) -> bool {
     if offset > raw.len() {
         return false;
@@ -115,6 +121,7 @@ fn boundary(raw: &[u8], offset: usize) -> bool {
     }
     false
 }
+#[cfg(test)]
 fn matches(raw: &[u8], offset: i64, ordinal: Option<i64>, start: bool) -> bool {
     if offset < 0 || !boundary(raw, offset as usize) {
         return false;
@@ -141,6 +148,7 @@ fn matches(raw: &[u8], offset: i64, ordinal: Option<i64>, start: bool) -> bool {
         .and_then(|c| std::str::from_utf8(&c[1]).ok()?.parse::<i64>().ok())
         == Some(expected)
 }
+#[cfg(test)]
 fn ordinal_positions(raw: &[u8], wanted: &HashSet<i64>) -> Result<HashMap<i64, (u64, u64)>> {
     let cuts = if raw.len() >= 64 * 1024 * 1024 && rayon::current_num_threads() > 1 {
         engine::record_cuts(raw, 8 * 1024 * 1024)?
@@ -149,6 +157,7 @@ fn ordinal_positions(raw: &[u8], wanted: &HashSet<i64>) -> Result<HashMap<i64, (
     };
     ordinal_positions_chunks(raw, wanted, &cuts)
 }
+#[cfg(test)]
 fn ordinal_positions_chunks(
     raw: &[u8],
     wanted: &HashSet<i64>,
@@ -171,6 +180,7 @@ fn ordinal_positions_chunks(
     }
     Ok(found)
 }
+#[cfg(test)]
 fn ordinal_positions_range(
     raw: &[u8],
     wanted: &HashSet<i64>,
@@ -199,9 +209,120 @@ fn ordinal_positions_range(
     }
     Ok(found)
 }
-fn mapping(path: &str) -> Result<memmap2::Mmap> {
-    let f = File::open(path)?;
-    Ok(unsafe { memmap2::MmapOptions::new().map(&f)? })
+fn byte(file: &engine::Rollout, at: u64) -> Result<Option<u8>> {
+    if at >= file.size {
+        return Ok(None);
+    }
+    let mut b = [0];
+    crate::platform::read_exact_at(&file.file, &mut b, at)?;
+    Ok(Some(b[0]))
+}
+fn file_matches(
+    file: &engine::Rollout,
+    offset: i64,
+    ordinal: Option<i64>,
+    start: bool,
+) -> Result<bool> {
+    let Ok(mut at) = u64::try_from(offset) else {
+        return Ok(false);
+    };
+    if at > file.size {
+        return Ok(false);
+    }
+    if at != 0 && byte(file, at - 1)? != Some(b'\n') {
+        if !byte(file, at)?.is_some_and(|b| b"\r\n".contains(&b)) {
+            return Ok(false);
+        }
+        let begin = file.before(at)?;
+        let mut parser = serde_json::Deserializer::from_reader(std::io::BufReader::new(
+            crate::platform::ReadRange {
+                file: &file.file,
+                offset: begin,
+                end: at,
+            },
+        ));
+        if <serde::de::IgnoredAny as Deserialize>::deserialize(&mut parser).is_err()
+            || parser.end().is_err()
+        {
+            return Ok(false);
+        }
+    }
+    let Some(expected) = ordinal else {
+        return Ok(true);
+    };
+    if !start && expected == -1 {
+        return Ok(at == 0);
+    }
+    if start {
+        while byte(file, at)?.is_some_and(|b| b"\r\n".contains(&b)) {
+            at += 1;
+        }
+    } else {
+        while at > 0 && byte(file, at - 1)?.is_some_and(|b| b"\r\n".contains(&b)) {
+            at -= 1;
+        }
+        at = file.before(at)?;
+    }
+    if at == file.size {
+        return Ok(false);
+    }
+    let bytes = file.range(at, (at + 180).min(file.size))?;
+    Ok(ordinal_regex()
+        .captures(&bytes)
+        .and_then(|c| std::str::from_utf8(&c[1]).ok()?.parse::<i64>().ok())
+        == Some(expected))
+}
+fn file_ordinals(
+    file: &engine::Rollout,
+    wanted: &HashSet<i64>,
+) -> Result<HashMap<i64, (u64, u64)>> {
+    let mut found = HashMap::new();
+    let mut previous_end = 0;
+    let mut offset = 0;
+    while offset < file.size {
+        let end = (offset + 8 * 1024 * 1024).min(file.size);
+        let bytes = file.range(offset, (end + 256).min(file.size))?;
+        for position in memchr::memmem::find_iter(&bytes, b"\"ordinal\"") {
+            let at = offset + position as u64;
+            if at >= end {
+                break;
+            }
+            if at < previous_end {
+                continue;
+            }
+            if let Some(cap) = ordinal_regex()
+                .captures(&bytes[position..])
+                .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))
+            {
+                let n = std::str::from_utf8(&cap[1])?.parse::<i64>()?;
+                if !wanted.contains(&n) {
+                    continue;
+                }
+            }
+            let begin = file.before(at)?;
+            let finish = file.after(at)?;
+            previous_end = finish;
+            let actual = if finish - begin > 8 * 1024 * 1024 {
+                crate::record::ordinal(file, begin, finish)?
+            } else {
+                serde_json::from_slice::<Value>(&file.range(begin, finish)?)?["ordinal"].as_i64()
+            };
+            let Some(actual) = actual.filter(|v| wanted.contains(v)) else {
+                continue;
+            };
+            if found
+                .insert(actual, (begin, finish))
+                .is_some_and(|v| v != (begin, finish))
+            {
+                return Err("Ambiguous rollout ordinal".into());
+            }
+        }
+        offset = end;
+    }
+    if wanted.iter().any(|n| !found.contains_key(n)) {
+        return Err("Missing rollout ordinal; cannot repair index".into());
+    }
+    Ok(found)
 }
 pub fn plan_files(
     infos: &[&Header],
@@ -227,6 +348,7 @@ pub fn plan_files(
                 bases: scan.bases,
                 has_ordinals: h.record.get("ordinal").is_some(),
                 inplace: false,
+                bounded: false,
                 temp: String::new(),
                 original: String::new(),
                 prepared_mtime: None,
@@ -266,17 +388,17 @@ pub fn plan_files(
         for base in files[i].bases.clone() {
             let j = by_id[&base.physical];
             if let std::collections::hash_map::Entry::Vacant(e) = maps.entry(j) {
-                e.insert(mapping(&files[j].path)?);
+                e.insert(engine::Rollout::open(&files[j].path)?);
             }
             let raw = &maps[&j];
             let expected = files[j].has_ordinals.then_some(base.ordinal - 1);
             let mut offset = base.offset;
-            if !matches(raw, offset as i64, expected, false) {
+            if !file_matches(raw, offset as i64, expected, false)? {
                 let n = expected.ok_or("Invalid history_base without ordinal evidence")?;
                 offset = if let Some(v) = repaired.get(&(j, n)) {
                     *v
                 } else {
-                    let v = ordinal_positions(raw, &HashSet::from([n]))?[&n].1;
+                    let v = file_ordinals(raw, &HashSet::from([n]))?[&n].1;
                     repaired.insert((j, n), v);
                     v
                 };
@@ -395,7 +517,7 @@ pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> 
     let result: Vec<Vec<Index>> = jobs
         .into_par_iter()
         .map(|(f, mut list)| {
-            let raw = mapping(&f.path)?;
+            let raw = engine::Rollout::open(&f.path)?;
             let mut needed = HashSet::new();
             let mut repairs = vec![];
             for (j, p) in list.iter_mut().enumerate() {
@@ -411,7 +533,7 @@ pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> 
                             n
                         }
                     });
-                    if matches(&raw, v, n, start) {
+                    if file_matches(&raw, v, n, start)? {
                         p.index.new[i] = Some(f.map(v as u64)? as i64);
                     } else {
                         let n = n.ok_or("Invalid index without ordinal evidence")?;
@@ -424,7 +546,7 @@ pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> 
             let resolved = if needed.is_empty() {
                 HashMap::new()
             } else {
-                ordinal_positions(&raw, &needed)?
+                file_ordinals(&raw, &needed)?
             };
             for (j, i, n, start) in repairs {
                 let (a, b) = resolved[&n];
@@ -541,7 +663,14 @@ fn inplace(file: &PlanFile, restore: bool) -> Result<()> {
         f.seek(SeekFrom::Start(p.start))?;
         let mut actual = vec![0; p.old.len()];
         f.read_exact(&mut actual)?;
-        if actual != p.old && (!restore || actual != p.new) {
+        if actual != p.old
+            && (!restore
+                || !actual
+                    .iter()
+                    .zip(&p.old)
+                    .zip(&p.new)
+                    .all(|((&v, &a), &b)| v == a || v == b))
+        {
             return Err("Rollout field changed outside migration".into());
         }
     }
@@ -558,6 +687,9 @@ fn cleanup_committed(home: &Path, files: &[PlanFile]) -> Result<()> {
     for f in files {
         app::remove(Path::new(&f.temp))?;
         app::remove(Path::new(&f.original))?;
+        if f.bounded {
+            app::remove(Path::new(&format!("{}{}", f.path, crate::transfer::SUFFIX)))?;
+        }
     }
     app::remove(&home.join(app::JOURNAL))
 }
@@ -573,7 +705,7 @@ pub fn recover(settings: &Settings) -> Result<bool> {
         value["indices"] = json!([]);
     }
     let mut j: Journal = serde_json::from_value(value)?;
-    if ![2, 3, 4].contains(&j.version)
+    if ![2, 3, 4, 5].contains(&j.version)
         || app::norm(Path::new(&j.database_dir))? != settings.database
     {
         return Err("Recovery journal version/database mismatch".into());
@@ -588,11 +720,14 @@ pub fn recover(settings: &Settings) -> Result<bool> {
             return Err("Invalid journal staging path".into());
         }
         f.map_init()?;
+        if f.bounded && (j.version != 5 || f.inplace || f.stamp.links != 1) {
+            return Err("Invalid bounded transfer journal".into());
+        }
     }
     for u in &j.indices {
         check_index(u)?;
     }
-    if j.committed {
+    if j.committed || j.restored {
         cleanup_committed(&settings.home, &j.files)?;
         return Ok(true);
     }
@@ -609,14 +744,23 @@ pub fn recover(settings: &Settings) -> Result<bool> {
     // Validate every rollback file before restoring any file.
     for f in &j.files {
         let p = Path::new(&f.path);
-        if f.inplace {
-            let raw = mapping(&f.path)?;
-            if raw.len() as u64 != f.stamp.size {
+        if f.bounded {
+            // The transfer ledger owns the source-prefix/destination-suffix boundary.
+            continue;
+        } else if f.inplace {
+            let source = File::open(p)?;
+            if source.metadata()?.len() != f.stamp.size {
                 return Err("Recovery file size changed".into());
             }
             for patch in &f.patches {
-                let actual = &raw[patch.start as usize..patch.end as usize];
-                if actual != patch.old && actual != patch.new {
+                let mut actual = vec![0; patch.old.len()];
+                crate::platform::read_exact_at(&source, &mut actual, patch.start)?;
+                if !actual
+                    .iter()
+                    .zip(&patch.old)
+                    .zip(&patch.new)
+                    .all(|((&v, &a), &b)| v == a || v == b)
+                {
                     return Err("Recovery field changed outside migration".into());
                 }
             }
@@ -638,7 +782,9 @@ pub fn recover(settings: &Settings) -> Result<bool> {
     }
     for f in &j.files {
         let p = Path::new(&f.path);
-        if f.inplace {
+        if f.bounded {
+            crate::transfer::restore(f)?;
+        } else if f.inplace {
             inplace(f, true)?;
         } else if Path::new(&f.original).exists() {
             app::replace(Path::new(&f.original), p)?;
@@ -650,7 +796,9 @@ pub fn recover(settings: &Settings) -> Result<bool> {
     config_write(settings, &config, &j.config_old)?;
     ht.commit()?;
     st.commit()?;
-    app::remove(&path)?;
+    j.restored = true;
+    journal_write(&settings.home, &j)?;
+    cleanup_committed(&settings.home, &j.files)?;
     Ok(true)
 }
 pub struct Plan {
@@ -780,6 +928,7 @@ pub fn migrate(
     ids: &HashSet<String>,
     all: bool,
     provider: &str,
+    selection: Option<&Value>,
     report: &(dyn Fn(String) + Sync),
 ) -> Result<Value> {
     let start = Instant::now();
@@ -817,11 +966,21 @@ pub fn migrate(
         .filter(|f| !f.patches.is_empty())
         .cloned()
         .collect();
+    let mut retained = 0;
     for f in &mut files {
         f.inplace = f.stamp.links == 1 && f.patches.iter().all(|p| p.old.len() == p.new.len());
+        f.bounded = !f.inplace && f.stamp.links == 1;
+        if f.bounded && f.map(f.stamp.size)? <= crate::transfer::RETAINED - retained {
+            // Keep the cheaper whole-file transaction only within a fixed total budget.
+            retained += f.map(f.stamp.size)?;
+            f.bounded = false;
+        }
         f.temp = format!("{}.provider-new", f.path);
         f.original = format!("{}.provider-original", f.path);
-        if Path::new(&f.temp).exists() || Path::new(&f.original).exists() {
+        if Path::new(&f.temp).exists()
+            || Path::new(&f.original).exists()
+            || Path::new(&format!("{}{}", f.path, crate::transfer::SUFFIX)).exists()
+        {
             return Err("Unrecognized staging files; recovery required".into());
         }
     }
@@ -832,6 +991,7 @@ pub fn migrate(
         .sum();
     let repaired = p.indices.iter().filter(|u| u.repaired).count();
     let mut needed: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut workspace: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
     let mut volumes: HashMap<&Path, PathBuf> = HashMap::new();
     for f in &files {
         if !f.inplace {
@@ -844,14 +1004,22 @@ pub fn migrate(
                     v.insert(crate::platform::volume(directory)?).clone()
                 }
             };
-            *needed.entry(root).or_default() += f.map(f.stamp.size)?;
+            let bytes = if f.bounded {
+                let entry = workspace.entry(root.clone()).or_default();
+                entry.0 += f.map(f.stamp.size)?.min(crate::transfer::BATCH);
+                entry.1 += 1;
+                f.map(f.stamp.size)?.saturating_sub(f.stamp.size) + 8192
+            } else {
+                f.map(f.stamp.size)?
+            };
+            *needed.entry(root).or_default() += bytes;
         }
     }
-    for (volume, bytes) in needed {
-        if app::available_space(&volume)? < bytes + 16 * 1024 * 1024 {
-            return Err("Insufficient free space for transaction".into());
-        }
+    for (volume, (bytes, count)) in workspace {
+        *needed.entry(volume).or_default() +=
+            bytes.min(crate::transfer::BATCH) + count.min(16) * crate::transfer::TAIL + 1024 * 1024;
     }
+    crate::diagnostics::check_space(&settings, &p, &files, ids, provider, selection, &needed)?;
     let count = files.len();
     let tasks = p.rows.len();
     let groups = p.groups;
@@ -861,7 +1029,7 @@ pub fn migrate(
         );
     }
     let mut j = Journal {
-        version: 4,
+        version: 5,
         database_dir: app::path_string(&settings.database),
         provider: provider.into(),
         rows: p.rows,
@@ -870,6 +1038,7 @@ pub fn migrate(
         config_old: settings.raw.clone(),
         config_new: p.config_new,
         committed: false,
+        restored: false,
     };
     app::ensure_closed()?;
     journal_write(&settings.home, &j)?;
@@ -880,21 +1049,40 @@ pub fn migrate(
             rewritten as f64 / 1048576.,
             repaired
         ));
-        j.files
-            .par_iter_mut()
-            .filter(|f| !f.inplace)
-            .try_for_each(|f| {
-                // Parallelize within a dominant file; balanced batches already
-                // have enough independent file jobs to occupy the worker pool.
-                engine::copy(
-                    &f.path,
-                    &f.temp,
-                    &f.patches,
-                    rewritten.div_ceil(2).max(64 * 1024 * 1024),
-                )?;
-                f.prepared_mtime = Some(app::stamp(Path::new(&f.temp))?.mtime);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-            })?;
+        let mut begin = 0;
+        while begin < j.files.len() {
+            let mut end = begin;
+            while end < j.files.len() && end - begin < 16 {
+                end += 1;
+            }
+            let sizes = j.files[begin..end]
+                .iter()
+                .map(|f| {
+                    if f.inplace {
+                        Ok(0)
+                    } else {
+                        f.map(f.stamp.size)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let budgets = crate::transfer::budgets(&sizes);
+            j.files[begin..end]
+                .par_iter_mut()
+                .zip(budgets.par_iter())
+                .filter(|(f, _)| !f.inplace)
+                .try_for_each(|(f, batch)| -> Result<()> {
+                    if f.bounded {
+                        crate::transfer::prepare(f, *batch)?;
+                    } else {
+                        // Parallelize within a dominant file; balanced batches already
+                        // have enough independent file jobs to occupy the worker pool.
+                        engine::copy(&f.path, &f.temp, &f.patches, *batch)?;
+                    }
+                    f.prepared_mtime = Some(app::stamp(Path::new(&f.temp))?.mtime);
+                    Ok(())
+                })?;
+            begin = end;
+        }
         journal_write(&settings.home, &j)?;
         let mut state = app::write_db(&settings.database.join("state_5.sqlite"))?;
         let mut history = app::write_db(&settings.database.join("thread_history_1.sqlite"))?;
@@ -902,7 +1090,23 @@ pub fn migrate(
         let ht = history.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_rows(&st, &j.rows, None)?;
         app::ensure_closed()?;
+        let changed_files: HashMap<_, _> = j.files.iter().map(|f| (f.path.as_str(), f)).collect();
         for f in &p.files {
+            let changed = changed_files.get(f.path.as_str());
+            if let Some(changed) = changed.filter(|f| !f.inplace) {
+                let staged = app::stamp(Path::new(&changed.temp))?;
+                if staged.size != changed.map(changed.stamp.size)?
+                    || Some(staged.mtime) != changed.prepared_mtime
+                {
+                    return Err("Prepared history changed outside migration".into());
+                }
+            }
+            if changed.is_some_and(|f| f.bounded) {
+                if app::stamp(Path::new(&f.path))?.size != 0 {
+                    return Err("Consumed history changed during preparation".into());
+                }
+                continue;
+            }
             if !f.stamp.same(&app::stamp(Path::new(&f.path))?) {
                 return Err("History changed during preparation".into());
             }
@@ -949,6 +1153,31 @@ pub fn migrate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_index_reads_match_original_validation_and_repairs() {
+        let raw =
+            b"{\"ordinal\":0}\r\n{\"ordinal\":1,\"payload\":{\"ordinal\":1}}\n{\"ordinal\":2}\n";
+        let path = std::env::temp_dir().join(format!("switcher-index-{}", std::process::id()));
+        fs::write(&path, raw).unwrap();
+        let file = engine::Rollout::open(path.to_str().unwrap()).unwrap();
+        for offset in -1..=raw.len() as i64 + 1 {
+            for ordinal in [None, Some(-1), Some(0), Some(1), Some(2)] {
+                for start in [true, false] {
+                    assert_eq!(
+                        file_matches(&file, offset, ordinal, start).unwrap(),
+                        matches(raw, offset, ordinal, start),
+                        "offset={offset} ordinal={ordinal:?} start={start}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            file_ordinals(&file, &HashSet::from([0, 1, 2])).unwrap(),
+            ordinal_positions(raw, &HashSet::from([0, 1, 2])).unwrap()
+        );
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
     #[test]
     fn ordinal_partition_boundaries_and_ambiguity() {
         let raw =

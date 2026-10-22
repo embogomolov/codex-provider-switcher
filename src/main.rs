@@ -1,11 +1,13 @@
 mod app;
+mod diagnostics;
 mod engine;
 mod migrate;
 mod platform;
+mod record;
+mod transfer;
 mod tui;
 use engine::Result;
-use rayon::prelude::*;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::HashSet,
     io::{self, IsTerminal, Write},
@@ -13,59 +15,8 @@ use std::{
     time::Instant,
 };
 
-fn legacy() -> Result<()> {
-    let v: Value = serde_json::from_reader(io::stdin().lock())?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(v["workers"].as_u64().unwrap_or(8).clamp(1, 32) as usize)
-        .build()?;
-    let result: Vec<Value> = match v["command"].as_str() {
-        Some("scan") => {
-            let paths = v["paths"].as_array().ok_or("Missing paths")?;
-            let provider = v["provider"].as_str().ok_or("Missing provider")?;
-            pool.install(|| {
-                paths
-                    .par_iter()
-                    .map(|p| {
-                        Ok(serde_json::to_value(engine::scan(
-                            p.as_str().ok_or("Invalid path")?,
-                            Some(provider),
-                        )?)?)
-                    })
-                    .collect::<Result<_>>()
-            })?
-        }
-        Some("copy") => {
-            let files = v["files"].as_array().ok_or("Missing files")?;
-            let parallel_threshold = files
-                .iter()
-                .try_fold(0u64, |sum, f| sum.checked_add(f["size"].as_u64()?))
-                .map_or(u64::MAX, |bytes| bytes.div_ceil(2).max(64 * 1024 * 1024));
-            pool.install(|| {
-                files
-                    .par_iter()
-                    .map(|f| {
-                        let p: Vec<engine::Patch> = serde_json::from_value(f["patches"].clone())?;
-                        engine::copy(
-                            f["path"].as_str().ok_or("Missing path")?,
-                            f["temp"].as_str().ok_or("Missing staging path")?,
-                            &p,
-                            parallel_threshold,
-                        )?;
-                        Ok(Value::Null)
-                    })
-                    .collect::<Result<_>>()
-            })?
-        }
-        _ => return Err("Unknown legacy engine operation".into()),
-    };
-    serde_json::to_writer(io::stdout().lock(), &result)?;
-    Ok(())
-}
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() && !io::stdin().is_terminal() {
-        return legacy();
-    }
     let mut home = platform::codex_home();
     let mut command = "tui";
     let mut provider = String::new();
@@ -142,7 +93,8 @@ fn run() -> Result<()> {
         if !yes {
             return Err("Writing requires --yes".into());
         }
-        let result = migrate::migrate(&settings, &ids, all, &provider, &|s| eprintln!("{s}"))?;
+        let result =
+            migrate::migrate(&settings, &ids, all, &provider, None, &|s| eprintln!("{s}"))?;
         println!("{result}");
         return Ok(());
     }

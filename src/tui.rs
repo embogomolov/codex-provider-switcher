@@ -1606,6 +1606,17 @@ pub fn run(settings: Settings) -> Result<()> {
                 Ok(true) => {
                     let home = ui.settings.home.clone();
                     let ids = ui.targets.clone();
+                    let highlighted = ui
+                        .visible
+                        .get(ui.cursor)
+                        .and_then(|&i| ui.data.as_ref().map(|data| &data.groups[i].root));
+                    let selection = serde_json::json!({
+                        "interface":"tui","single_pick":ui.single_pick,
+                        "highlighted_id":highlighted,"checked_ids":ui.selected.iter().collect::<std::collections::BTreeSet<_>>(),
+                        "target_ids":ids.iter().collect::<std::collections::BTreeSet<_>>(),
+                        "visible_count":ui.visible.len(),"search_active":!ui.query.text.is_empty(),
+                        "show_archived":ui.archived,
+                    });
                     let provider = ui.target.clone();
                     let tx = tx.clone();
                     ui.view = View::Busy;
@@ -1614,9 +1625,17 @@ pub fn run(settings: Settings) -> Result<()> {
                         let result = (|| {
                             let mut settings = Settings::load(&home)?;
                             settings.update_default = false;
-                            migrate::migrate(&settings, &ids, false, &provider, &|s| {
-                                let _ = tx.send(Ok(s.replace("task families", "conversations")));
-                            })
+                            migrate::migrate(
+                                &settings,
+                                &ids,
+                                false,
+                                &provider,
+                                Some(&selection),
+                                &|s| {
+                                    let _ =
+                                        tx.send(Ok(s.replace("task families", "conversations")));
+                                },
+                            )
                         })();
                         let message = match result {
                             Ok(value) => format!(

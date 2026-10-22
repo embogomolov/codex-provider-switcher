@@ -15,6 +15,59 @@ mod os;
 compile_error!("Supported platforms: Windows and macOS");
 pub use os::*;
 
+pub struct ReadRange<'a> {
+    pub file: &'a File,
+    pub offset: u64,
+    pub end: u64,
+}
+impl std::io::Read for ReadRange<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = (self.end - self.offset).min(bytes.len() as u64) as usize;
+        read_exact_at(self.file, &mut bytes[..count], self.offset)
+            .map_err(std::io::Error::other)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
+}
+
+pub fn read_exact_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> Result<()> {
+    while !bytes.is_empty() {
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, bytes, offset);
+        #[cfg(target_os = "macos")]
+        let read = std::os::unix::fs::FileExt::read_at(file, bytes, offset);
+        match read {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+            Ok(n) => {
+                offset += n as u64;
+                bytes = &mut bytes[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+pub fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> Result<()> {
+    while !bytes.is_empty() {
+        #[cfg(windows)]
+        let written = std::os::windows::fs::FileExt::seek_write(file, bytes, offset);
+        #[cfg(target_os = "macos")]
+        let written = std::os::unix::fs::FileExt::write_at(file, bytes, offset);
+        match written {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+            Ok(n) => {
+                offset += n as u64;
+                bytes = &bytes[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_codex_executable(name: &[u8]) -> bool {
     let name = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
         &name[..name.len() - 4]

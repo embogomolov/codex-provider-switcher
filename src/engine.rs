@@ -1,4 +1,3 @@
-//! Typed JSONL scan/copy engine shared by the standalone app and legacy test adapter.
 //! No Codex state is mutated by `scan`; `copy` only creates new staging files.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use memchr::{memchr, memrchr};
@@ -9,14 +8,85 @@ use serde::{
     de::{Error, MapAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::{BufWriter, Write},
-};
+use std::{collections::HashMap, fs::File};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BUFFER: usize = 8 * 1024 * 1024;
+const SCAN_WINDOW: u64 = 64 * 1024 * 1024;
+
+pub struct Rollout {
+    pub file: File,
+    pub size: u64,
+}
+impl Rollout {
+    pub fn open(path: &str) -> Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        if size == 0 {
+            return Err("Empty rollout".into());
+        }
+        let mut last = [0];
+        crate::platform::read_exact_at(&file, &mut last, size - 1)?;
+        if last != [b'\n'] {
+            return Err("Incomplete rollout".into());
+        }
+        Ok(Self { file, size })
+    }
+    pub fn range(&self, start: u64, end: u64) -> Result<memmap2::Mmap> {
+        if start >= end || end > self.size {
+            return Err("Invalid rollout range".into());
+        }
+        Ok(unsafe {
+            memmap2::MmapOptions::new()
+                .offset(start)
+                .len((end - start).try_into()?)
+                .map(&self.file)?
+        })
+    }
+    pub fn before(&self, mut at: u64) -> Result<u64> {
+        if at > self.size {
+            return Err("Offset outside rollout".into());
+        }
+        while at != 0 {
+            let begin = at.saturating_sub(BUFFER as u64);
+            let bytes = self.range(begin, at)?;
+            if let Some(index) = memrchr(b'\n', &bytes) {
+                return Ok(begin + index as u64 + 1);
+            }
+            at = begin;
+        }
+        Ok(0)
+    }
+    pub fn after(&self, mut at: u64) -> Result<u64> {
+        while at < self.size {
+            let end = (at + BUFFER as u64).min(self.size);
+            let bytes = self.range(at, end)?;
+            if let Some(index) = memchr(b'\n', &bytes) {
+                return Ok(at + index as u64 + 1);
+            }
+            at = end;
+        }
+        Err("Incomplete record".into())
+    }
+    pub fn cuts(&self, block: u64) -> Result<Vec<u64>> {
+        if block == 0 {
+            return Err("Empty scan block".into());
+        }
+        let mut cuts = vec![0u64];
+        while let Some(at) = cuts
+            .last()
+            .unwrap()
+            .checked_add(block)
+            .filter(|at| *at < self.size)
+        {
+            cuts.push(self.after(at)?);
+        }
+        if cuts.last() != Some(&self.size) {
+            cuts.push(self.size);
+        }
+        Ok(cuts)
+    }
+}
 
 struct UniqueObject<'a>(HashMap<String, &'a RawValue>);
 impl<'de> Deserialize<'de> for UniqueObject<'de> {
@@ -65,48 +135,86 @@ fn patch(raw: &str, keys: &[&str], value: Value, offset: usize) -> Result<Patch>
 }
 
 pub fn scan(path: &str, provider: Option<&str>) -> Result<Scan> {
-    let file = File::open(path)?;
-    // Read-only map of an offline rollout. The orchestrator checks size/mtime again before writing.
-    let data = unsafe { memmap2::MmapOptions::new().map(&file)? };
-    if data.last() != Some(&b'\n') {
-        return Err("Incomplete rollout".into());
+    let rollout = Rollout::open(path)?;
+    if provider.is_none() {
+        return scan_record(&rollout, 0, rollout.after(0)?, None);
     }
-    // Referenced paginated histories need their lineage header, not a provider scan.
-    let Some(provider) = provider else {
-        let end = memchr(b'\n', &data).ok_or("Incomplete header")? + 1;
-        return scan_range(&data[..end], 0, None);
-    };
-    let block = 8 * 1024 * 1024;
-    if data.len() < 64 * 1024 * 1024 {
-        return scan_range(&data, 0, Some(provider));
+    if rollout.size <= BUFFER as u64 {
+        return scan_range(&rollout.range(0, rollout.size)?, 0, provider);
     }
-    scan_partitioned(&data, provider, block)
+    static POOL: std::sync::OnceLock<
+        std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+    > = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(4))
+            .build()
+    });
+    let pool = pool
+        .as_ref()
+        .map_err(|e| format!("Cannot create history scan workers: {e}"))?;
+    pool.install(|| scan_regions(&rollout, provider, SCAN_WINDOW))
 }
 
-fn scan_partitioned(data: &[u8], provider: &str, block: usize) -> Result<Scan> {
-    if data.last() != Some(&b'\n') {
-        return Err("Incomplete rollout".into());
-    }
-    if data.len() <= block || rayon::current_num_threads() == 1 {
-        return scan_range(data, 0, Some(provider));
-    }
-    let cuts = record_cuts(data, block)?;
-    let parts: Vec<Scan> = cuts
+fn scan_regions(rollout: &Rollout, provider: Option<&str>, block: u64) -> Result<Scan> {
+    let cuts = rollout.cuts(block)?;
+    let parts = cuts
         .par_windows(2)
-        .map(|range| scan_range(&data[range[0]..range[1]], range[0], Some(provider)))
-        .collect::<Result<_>>()?;
+        .map(|range| scan_region(rollout, range[0], range[1], provider))
+        .collect::<Result<Vec<_>>>()?;
     let mut combined = Scan {
-        patches: Vec::with_capacity(parts.iter().map(|p| p.patches.len()).sum()),
-        bases: Vec::with_capacity(parts.iter().map(|p| p.bases.len()).sum()),
+        patches: vec![],
+        bases: vec![],
     };
-    for mut p in parts {
-        combined.patches.append(&mut p.patches);
-        combined.bases.append(&mut p.bases);
+    for mut part in parts {
+        combined.patches.append(&mut part.patches);
+        combined.bases.append(&mut part.bases);
+    }
+    Ok(combined)
+}
+fn scan_region(rollout: &Rollout, begin: u64, limit: u64, provider: Option<&str>) -> Result<Scan> {
+    static MARKER: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let marker = MARKER.get_or_init(|| {
+        regex::bytes::Regex::new(r#""(?:session_meta|thread_settings_applied)""#).unwrap()
+    });
+    let mut combined = Scan {
+        patches: vec![],
+        bases: vec![],
+    };
+    let mut previous_end = 0;
+    let mut offset = begin;
+    while offset < limit {
+        let end = (offset + SCAN_WINDOW).min(limit);
+        let bytes = rollout.range(offset, (end + 32).min(limit))?;
+        for found in marker.find_iter(&bytes) {
+            let at = offset + found.start() as u64;
+            if at >= end {
+                break;
+            }
+            if at < previous_end {
+                continue;
+            }
+            let start = rollout.before(at)?;
+            let finish = rollout.after(at)?;
+            let mut scan = scan_record(rollout, start, finish, provider)?;
+            combined.patches.append(&mut scan.patches);
+            combined.bases.append(&mut scan.bases);
+            previous_end = finish;
+        }
+        offset = end.max(previous_end);
     }
     Ok(combined)
 }
 
+fn scan_record(rollout: &Rollout, start: u64, end: u64, provider: Option<&str>) -> Result<Scan> {
+    if end - start > BUFFER as u64 {
+        return crate::record::scan(rollout, start, end, provider);
+    }
+    scan_range(&rollout.range(start, end)?, start.try_into()?, provider)
+}
+
 // Shared by provider-field scanning and ordinal recovery.
+#[cfg(test)]
 pub(crate) fn record_cuts(data: &[u8], block: usize) -> Result<Vec<usize>> {
     // Split only after complete records. A large single record stays in one job;
     // jumping past its newline avoids repeatedly searching through that record.
@@ -220,90 +328,40 @@ fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or_else(|| "Missing string".into())
 }
 
-pub fn copy(path: &str, temp: &str, patches: &[Patch], parallel_threshold: u64) -> Result<()> {
-    let src = File::open(path)?;
-    let raw = unsafe { memmap2::MmapOptions::new().map(&src)? };
-    let mut end = 0;
-    for p in patches {
-        if p.start < end
-            || p.end < p.start
-            || p.end > raw.len() as u64
-            || raw[p.start as usize..p.end as usize] != p.old
-        {
-            return Err("Invalid or changed copy patch".into());
+pub fn copy(path: &str, temp: &str, patches: &[Patch], batch: u64) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let source = File::open(path)?;
+    crate::transfer::validate_patches(&source, patches)?;
+    let transform = crate::transfer::Transform::new(source.metadata()?.len(), patches)?;
+    if source.metadata()?.len() <= BUFFER as u64 {
+        let raw = unsafe { memmap2::MmapOptions::new().map(&source)? };
+        let mut destination = BufWriter::with_capacity(
+            128 * 1024,
+            crate::platform::staging_file(std::path::Path::new(temp), false)?,
+        );
+        let mut at = 0;
+        for patch in patches {
+            destination.write_all(&raw[at..patch.start as usize])?;
+            destination.write_all(&patch.new)?;
+            at = patch.end as usize;
         }
-        end = p.end;
+        destination.write_all(&raw[at..])?;
+        destination.flush()?;
+        return crate::platform::finish_staging(&source, destination.get_ref());
     }
-    let mapped = rayon::current_num_threads() > 1 && raw.len() as u64 >= parallel_threshold;
-    if mapped {
-        return copy_mapped(&src, &raw, temp, patches);
-    }
-    let mut dst = BufWriter::with_capacity(
-        128 * 1024,
-        crate::platform::staging_file(std::path::Path::new(temp), false)?,
-    );
-    let mut at = 0;
-    for p in patches {
-        for chunk in raw[at..p.start as usize].chunks(BUFFER) {
-            dst.write_all(chunk)?;
-        }
-        dst.write_all(&p.new)?;
-        at = p.end as usize;
-    }
-    for chunk in raw[at..].chunks(BUFFER) {
-        dst.write_all(chunk)?;
-    }
-    dst.flush()?;
-    crate::platform::finish_staging(&src, dst.get_ref())?;
-    Ok(())
-}
-
-fn copy_mapped(source: &File, raw: &[u8], temp: &str, patches: &[Patch]) -> Result<()> {
-    let mut spans = Vec::with_capacity(patches.len() * 2 + 1);
-    let mut ends = Vec::with_capacity(patches.len() * 2 + 1);
-    let mut length = 0usize;
-    let mut push = |bytes| {
-        let bytes: &[u8] = bytes;
-        if !bytes.is_empty() {
-            length += bytes.len();
-            spans.push(bytes);
-            ends.push(length);
-        }
-    };
-    let mut at = 0;
-    for p in patches {
-        push(&raw[at..p.start as usize]);
-        push(&p.new);
-        at = p.end as usize;
-    }
-    push(&raw[at..]);
     let file = crate::platform::staging_file(std::path::Path::new(temp), true)?;
-    file.set_len(length as u64)?;
-    if length == 0 {
-        crate::platform::finish_staging(source, &file)?;
-        return Ok(());
-    }
-    // Exclusive newly-created staging file; mutable chunks do not overlap.
-    let mut dst = unsafe { memmap2::MmapOptions::new().map_mut(&file)? };
-    dst.par_chunks_mut(BUFFER)
-        .enumerate()
-        .for_each(|(i, output)| {
-            let mut at = i * BUFFER;
-            let mut span = ends.partition_point(|end| *end <= at);
-            let mut written = 0;
-            while written < output.len() {
-                let start = if span == 0 { 0 } else { ends[span - 1] };
-                let count = (ends[span] - at).min(output.len() - written);
-                output[written..written + count]
-                    .copy_from_slice(&spans[span][at - start..at - start + count]);
-                at += count;
-                written += count;
-                span += 1;
-            }
-        });
-    dst.flush()?;
-    crate::platform::finish_staging(source, &file)?;
-    Ok(())
+    let size = source
+        .metadata()?
+        .len()
+        .checked_add_signed(
+            patches
+                .iter()
+                .map(|p| p.new.len() as i64 - p.old.len() as i64)
+                .sum(),
+        )
+        .ok_or("Copy length overflow")?;
+    file.set_len(size)?;
+    transform.copy(&source, &file, batch)
 }
 
 pub(crate) mod bytes {
@@ -353,12 +411,16 @@ mod partition_tests {
             .num_threads(4)
             .build()
             .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("switcher-window-scan-{}", std::process::id()));
+        std::fs::write(&path, raw).unwrap();
+        let file = Rollout::open(path.to_str().unwrap()).unwrap();
         for provider in ["factory", "openai", "second"] {
             let expected =
                 serde_json::to_value(scan_range(raw, 0, Some(provider)).unwrap()).unwrap();
             for block in 1..=raw.len() + 1 {
                 let actual = pool
-                    .install(|| scan_partitioned(raw, provider, block))
+                    .install(|| scan_regions(&file, Some(provider), block as u64))
                     .unwrap();
                 assert_eq!(
                     serde_json::to_value(actual).unwrap(),
@@ -367,8 +429,14 @@ mod partition_tests {
                 );
             }
         }
-        assert!(scan_partitioned(&raw[..raw.len() - 1], "factory", 32).is_err());
+        drop(file);
+        std::fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+        assert!(Rollout::open(path.to_str().unwrap()).is_err());
         let bad = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{}}}\n";
-        assert!(scan_partitioned(bad, "factory", 1).is_err());
+        std::fs::write(&path, bad).unwrap();
+        let file = Rollout::open(path.to_str().unwrap()).unwrap();
+        assert!(scan_regions(&file, Some("factory"), 1).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }

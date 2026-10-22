@@ -18,3 +18,4 @@ Thumbs.db
 .provider-switch*
 *.provider-original
 *.provider-new
+*.provider-progress
