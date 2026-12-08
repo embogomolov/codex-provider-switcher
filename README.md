@@ -44,8 +44,8 @@ This command also sets the default provider. Run `--help` for other options.
 
 ## Notes
 
-- Checked with Codex `0.153.2` and `0.162.0-alpha.2`. Unsupported history layouts
-  are rejected.
+- Checked with Codex `0.153.2` through `0.171.0` (including `.jsonl.zst`
+  compressed histories). Unsupported history layouts are rejected.
 - API keys are saved as plain text in Codex `config.toml`. You can choose
   environment-variable authentication or no authentication for a local server.
 - After an interrupted change, keep Codex closed and run the switcher again to

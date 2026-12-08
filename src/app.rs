@@ -6,9 +6,10 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -319,12 +320,75 @@ pub fn roots(home: &Path) -> Result<Vec<PathBuf>> {
         .map(|n| norm(&home.join(n)))
         .collect()
 }
+const COMPRESSED_SUFFIX: &str = ".zst";
+
+pub fn is_compressed(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.ends_with(".jsonl.zst"))
+}
+pub fn plain_rollout_path(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return path.to_path_buf();
+    };
+    match name.strip_suffix(COMPRESSED_SUFFIX) {
+        Some(plain) if plain.ends_with(".jsonl") => path.with_file_name(plain),
+        _ => path.to_path_buf(),
+    }
+}
+pub fn compressed_rollout_path(path: &Path) -> PathBuf {
+    if is_compressed(path) {
+        return path.to_path_buf();
+    }
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let mut compressed = name.to_os_string();
+    compressed.push(COMPRESSED_SUFFIX);
+    path.with_file_name(compressed)
+}
+fn plain_file_name(path: &Path) -> Option<std::ffi::OsString> {
+    plain_rollout_path(path).file_name().map(ToOwned::to_owned)
+}
+fn rollout_stem(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+        .unwrap_or(&name)
+        .to_owned()
+}
+fn path_lookup_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
 pub fn checked(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     let path = norm(path)?;
     if !roots.iter().any(|r| path.starts_with(r)) {
         return Err("History path is outside Codex history directories".into());
     }
     Ok(path)
+}
+fn resolve_rollout(raw: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
+    let plain = plain_rollout_path(raw);
+    match fs::canonicalize(&plain) {
+        Ok(p) => {
+            if !roots.iter().any(|r| p.starts_with(r)) {
+                return Err("History path is outside Codex history directories".into());
+            }
+            return Ok(p);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    checked(&compressed_rollout_path(&plain), roots)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stamp {
@@ -368,11 +432,24 @@ pub struct Row {
     pub subagent: bool,
 }
 #[derive(Clone, Debug)]
+pub struct HeaderBase {
+    pub thread_id: String,
+    pub end_byte_offset: Option<u64>,
+    pub end_ordinal_exclusive: Option<i64>,
+}
+#[derive(Clone, Debug)]
 pub struct Header {
     pub path: PathBuf,
     pub owner: String,
     pub physical: String,
-    pub record: Value,
+    pub compressed: bool,
+    pub has_ordinal: bool,
+    pub parent: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub forked_from_id: Option<String>,
+    pub session_id: Option<String>,
+    pub has_history_base: bool,
+    pub history_base: Option<HeaderBase>,
     pub stamp: Stamp,
 }
 #[derive(Clone, Debug)]
@@ -401,7 +478,9 @@ fn parent(source: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
-fn walk(root: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn walk_parallel(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
     for e in fs::read_dir(root)? {
         let e = e?;
         let t = e.file_type()?;
@@ -409,36 +488,191 @@ fn walk(root: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
             return Err("Linked history directory/file requires inspection".into());
         }
         if t.is_dir() {
-            walk(&e.path(), paths)?;
-        } else if e.path().extension().is_some_and(|s| s == "jsonl") {
-            paths.insert(e.path());
-        } else if e.file_name().to_string_lossy().ends_with(".jsonl.zst") {
-            return Err("Compressed histories are not supported".into());
+            dirs.push(e.path());
+        } else {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                files.push(e.path());
+            }
         }
     }
-    Ok(())
-}
-fn header(path: &Path) -> Result<Header> {
-    let file = File::open(path)?;
-    let before = stamp_file(&file)?;
-    let mut raw = Vec::new();
-    std::io::Read::take(BufReader::new(file), 16 * 1024 * 1024).read_until(b'\n', &mut raw)?;
-    if raw.last() != Some(&b'\n') {
-        return Err("Incomplete or oversized history header".into());
+    if !dirs.is_empty() {
+        let nested: Vec<Vec<PathBuf>> = dirs
+            .into_par_iter()
+            .map(|dir| walk_parallel(&dir))
+            .collect::<Result<_>>()?;
+        for mut part in nested {
+            files.append(&mut part);
+        }
     }
-    let record: Value = serde_json::from_slice(&raw)?;
-    if record["type"] != "session_meta" {
+    Ok(files)
+}
+
+const HEADER_LIMIT: usize = 16 * 1024 * 1024;
+const HEADER_IN_CHUNK: usize = 32 * 1024;
+const HEADER_OUT_CHUNK: usize = 64 * 1024;
+
+struct HeaderScratch {
+    dctx: zstd::zstd_safe::DCtx<'static>,
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    line: Vec<u8>,
+}
+impl HeaderScratch {
+    fn new() -> Self {
+        Self {
+            dctx: zstd::zstd_safe::DCtx::create(),
+            in_buf: vec![0u8; HEADER_IN_CHUNK],
+            out_buf: vec![0u8; HEADER_OUT_CHUNK],
+            line: Vec::with_capacity(32 * 1024),
+        }
+    }
+}
+
+thread_local! {
+    static HEADER_SCRATCH: RefCell<HeaderScratch> = RefCell::new(HeaderScratch::new());
+}
+
+fn read_first_line_plain(file: &mut File, scratch: &mut HeaderScratch) -> Result<()> {
+    scratch.line.clear();
+    loop {
+        let n = file.read(&mut scratch.out_buf)?;
+        if n == 0 {
+            return Err("Incomplete or oversized history header".into());
+        }
+        let chunk = &scratch.out_buf[..n];
+        if let Some(nl) = memchr::memchr(b'\n', chunk) {
+            let take = nl + 1;
+            if scratch.line.len() + take > HEADER_LIMIT {
+                return Err("Incomplete or oversized history header".into());
+            }
+            scratch.line.extend_from_slice(&chunk[..take]);
+            return Ok(());
+        }
+        if scratch.line.len() + n > HEADER_LIMIT {
+            return Err("Incomplete or oversized history header".into());
+        }
+        scratch.line.extend_from_slice(chunk);
+    }
+}
+
+fn read_first_line_zstd(file: &mut File, scratch: &mut HeaderScratch) -> Result<()> {
+    scratch.line.clear();
+    scratch
+        .dctx
+        .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+        .map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut eof = false;
+    loop {
+        if in_pos == in_len && !eof {
+            in_pos = 0;
+            in_len = file.read(&mut scratch.in_buf)?;
+            if in_len == 0 {
+                eof = true;
+            }
+        }
+        if in_pos == in_len && eof {
+            return Err("Incomplete or oversized history header".into());
+        }
+        let mut input = zstd::zstd_safe::InBuffer::around(&scratch.in_buf[in_pos..in_len]);
+        let mut output = zstd::zstd_safe::OutBuffer::around(&mut scratch.out_buf);
+        let ret = scratch
+            .dctx
+            .decompress_stream(&mut output, &mut input)
+            .map_err(|code| std::io::Error::other(zstd::zstd_safe::get_error_name(code)))?;
+        let consumed = input.pos();
+        let produced = output.pos();
+        in_pos += consumed;
+        if produced > 0 {
+            let chunk = &scratch.out_buf[..produced];
+            if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                let take = nl + 1;
+                if scratch.line.len() + take > HEADER_LIMIT {
+                    return Err("Incomplete or oversized history header".into());
+                }
+                scratch.line.extend_from_slice(&chunk[..take]);
+                return Ok(());
+            }
+            if scratch.line.len() + produced > HEADER_LIMIT {
+                return Err("Incomplete or oversized history header".into());
+            }
+            scratch.line.extend_from_slice(chunk);
+        } else if consumed == 0 {
+            if ret != 0 {
+                return Err("Incomplete compressed history header".into());
+            }
+            return Err("Incomplete or oversized history header".into());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawPayload {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    source: Value,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
+    #[serde(default)]
+    forked_from_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    history_base: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct RawHeader {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    ordinal: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    payload: Option<RawPayload>,
+}
+
+fn header(path: &Path) -> Result<Header> {
+    let mut file = File::open(path)?;
+    let before = stamp_file(&file)?;
+    let compressed = is_compressed(path);
+    let parsed: RawHeader = HEADER_SCRATCH.with(|cell| -> Result<RawHeader> {
+        let mut scratch = cell.borrow_mut();
+        if compressed {
+            read_first_line_zstd(&mut file, &mut scratch)?;
+        } else {
+            read_first_line_plain(&mut file, &mut scratch)?;
+        }
+        Ok(serde_json::from_slice(&scratch.line)?)
+    })?;
+    if parsed.kind != "session_meta" {
         return Err("Missing session_meta".into());
     }
-    let owner = record["payload"]["id"]
-        .as_str()
+    let payload = parsed.payload.ok_or("Missing history owner")?;
+    let owner = payload
+        .id
         .filter(|s| !s.is_empty())
-        .ok_or("Missing history owner")?
-        .to_owned();
-    if !before.same(&stamp(path)?) {
+        .ok_or("Missing history owner")?;
+    if !before.same(&stamp_file(&file)?) {
         return Err("History changed while reading; refresh after closing Codex".into());
     }
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let has_history_base = payload.history_base.as_ref().is_some_and(|v| !v.is_null());
+    let history_base = payload
+        .history_base
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .and_then(|v| {
+            let thread_id = v["thread_id"].as_str()?.to_owned();
+            Some(HeaderBase {
+                thread_id,
+                end_byte_offset: v["end_byte_offset"].as_u64(),
+                end_ordinal_exclusive: v["end_ordinal_exclusive"].as_i64(),
+            })
+        });
+    let name = rollout_stem(path);
     let physical = if name.len() >= 36 && name.is_char_boundary(name.len() - 36) {
         let tail = &name[name.len() - 36..];
         if tail.bytes().enumerate().all(|(i, c)| {
@@ -459,13 +693,24 @@ fn header(path: &Path) -> Result<Header> {
         path: path.to_owned(),
         owner,
         physical,
-        record,
+        compressed,
+        has_ordinal: parsed.ordinal.is_some(),
+        parent: parent(&payload.source),
+        parent_thread_id: payload.parent_thread_id.filter(|s| !s.is_empty()),
+        forked_from_id: payload.forked_from_id.filter(|s| !s.is_empty()),
+        session_id: payload.session_id.filter(|s| !s.is_empty()),
+        has_history_base,
+        history_base,
         stamp: before,
     })
 }
-pub fn catalog(settings: &Settings) -> Result<Catalog> {
-    let start = Instant::now();
-    let db = read_db(&settings.database.join("state_5.sqlite"))?;
+type DbCatalog = (
+    BTreeMap<String, Row>,
+    HashMap<String, Option<String>>,
+    Vec<(String, String)>,
+);
+fn load_db_catalog(database: &Path) -> Result<DbCatalog> {
+    let db = read_db(&database.join("state_5.sqlite"))?;
     db.execute_batch("BEGIN")?;
     let available = columns(&db, "threads")?;
     for c in [
@@ -495,38 +740,81 @@ pub fn catalog(settings: &Settings) -> Result<Catalog> {
     .into_iter()
     .filter(|c| available.contains(*c))
     .collect();
+    let idx = |name: &str| wanted.iter().position(|&c| c == name);
+    let i_id = idx("id").unwrap();
+    let i_name = idx("name");
+    let i_title = idx("title");
+    let i_cwd = idx("cwd");
+    let i_provider = idx("model_provider").unwrap();
+    let i_updated = idx("updated_at");
+    let i_path = idx("rollout_path").unwrap();
+    let i_archived = idx("archived").unwrap();
+    let i_history_mode = idx("history_mode").unwrap();
+    let i_source = idx("source");
+    let i_thread_source = idx("thread_source");
     let mut q = db.prepare(&format!("SELECT {} FROM threads", wanted.join(",")))?;
     let mut cursor = q.query([])?;
     let mut rows = BTreeMap::new();
     let mut sources = HashMap::new();
     while let Some(r) = cursor.next()? {
-        let mut v = serde_json::Map::new();
-        for (i, c) in wanted.iter().enumerate() {
-            v.insert((*c).to_owned(), sql_json(r.get_ref(i)?)?);
-        }
-        let v = Value::Object(v);
-        let id = v["id"].as_str().ok_or("Invalid task ID")?.to_owned();
-        sources.insert(id.clone(), parent(&v["source"]));
+        let get_str = |i: usize| -> Result<Option<String>> {
+            Ok(match r.get_ref(i)? {
+                ValueRef::Null => None,
+                ValueRef::Text(s) => Some(std::str::from_utf8(s)?.to_owned()),
+                ValueRef::Blob(_) => return Err("Unexpected binary database metadata".into()),
+                _ => None,
+            })
+        };
+        let get_i64 = |i: usize| -> Result<Option<i64>> {
+            Ok(match r.get_ref(i)? {
+                ValueRef::Null => None,
+                ValueRef::Integer(n) => Some(n),
+                ValueRef::Blob(_) => return Err("Unexpected binary database metadata".into()),
+                _ => None,
+            })
+        };
+        let id = get_str(i_id)?.ok_or("Invalid task ID")?;
+        let source_val = match i_source {
+            Some(i) => sql_json(r.get_ref(i)?)?,
+            None => Value::Null,
+        };
+        let source_parent = parent(&source_val);
+        let thread_source = match i_thread_source {
+            Some(i) => get_str(i)?,
+            None => None,
+        };
+        let name = match i_name {
+            Some(i) => get_str(i)?,
+            None => None,
+        };
+        let title = match i_title {
+            Some(i) => get_str(i)?,
+            None => None,
+        };
+        let label = name
+            .filter(|s| !s.is_empty())
+            .or_else(|| title.filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "(untitled)".into());
+        let subagent = thread_source.as_deref() == Some("subagent") || source_parent.is_some();
+        sources.insert(id.clone(), source_parent);
         rows.insert(
             id.clone(),
             Row {
                 id,
-                model_provider: v["model_provider"].as_str().map(str::to_owned),
-                rollout_path: v["rollout_path"]
-                    .as_str()
-                    .ok_or("Missing rollout path")?
-                    .to_owned(),
-                archived: v["archived"].as_i64().ok_or("Invalid archive flag")?,
-                history_mode: v["history_mode"].as_str().map(str::to_owned),
-                label: v["name"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| v["title"].as_str().filter(|s| !s.is_empty()))
-                    .unwrap_or("(untitled)")
-                    .to_owned(),
-                cwd: v["cwd"].as_str().unwrap_or("").to_owned(),
-                updated: v["updated_at"].as_i64().unwrap_or(0),
-                subagent: v["thread_source"] == "subagent" || parent(&v["source"]).is_some(),
+                model_provider: get_str(i_provider)?,
+                rollout_path: get_str(i_path)?.ok_or("Missing rollout path")?,
+                archived: get_i64(i_archived)?.ok_or("Invalid archive flag")?,
+                history_mode: get_str(i_history_mode)?,
+                label,
+                cwd: match i_cwd {
+                    Some(i) => get_str(i)?.unwrap_or_default(),
+                    None => String::new(),
+                },
+                updated: match i_updated {
+                    Some(i) => get_i64(i)?.unwrap_or(0),
+                    None => 0,
+                },
+                subagent,
             },
         );
     }
@@ -538,49 +826,87 @@ pub fn catalog(settings: &Settings) -> Result<Catalog> {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?;
     }
-    drop(cursor);
-    drop(q);
-    drop(db);
-    let roots = roots(&settings.home)?;
-    let mut paths = BTreeSet::new();
-    for root in &roots {
-        walk(root, &mut paths)?;
-    }
-    // Files are still canonicalized and link-checked; independent filesystem
-    // lookups run on the same bounded worker pool as header reads.
-    let mut paths: BTreeSet<PathBuf> = paths.par_iter().map(|p| norm(p)).collect::<Result<_>>()?;
+    Ok((rows, sources, edges))
+}
+pub fn catalog(settings: &Settings) -> Result<Catalog> {
+    let start = Instant::now();
+    let (db_result, fs_result) = rayon::join(
+        || load_db_catalog(&settings.database),
+        || -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>)> {
+            let roots = roots(&settings.home)?;
+            let lists: Vec<Vec<PathBuf>> = roots
+                .par_iter()
+                .map(|root| walk_parallel(root))
+                .collect::<Result<_>>()?;
+            let mut paths = BTreeSet::new();
+            for list in lists {
+                paths.extend(list);
+            }
+            Ok((roots, paths))
+        },
+    );
+    let (rows, sources, edges) = db_result?;
+    let (roots, mut paths) = fs_result?;
+    let plain_paths: HashSet<PathBuf> = paths
+        .iter()
+        .filter(|p| !is_compressed(p))
+        .cloned()
+        .collect();
+    let mut duplicate_siblings = HashSet::new();
+    paths.retain(|p| {
+        if is_compressed(p) {
+            let plain = plain_rollout_path(p);
+            if plain_paths.contains(&plain) {
+                duplicate_siblings.insert(plain);
+                return false;
+            }
+        }
+        true
+    });
+    let mut by_key: HashMap<String, PathBuf> = HashMap::with_capacity(paths.len());
     let mut by_name: HashMap<std::ffi::OsString, Vec<PathBuf>> = HashMap::new();
     for p in &paths {
-        by_name
-            .entry(p.file_name().unwrap().to_owned())
-            .or_default()
-            .push(p.clone());
+        by_key.insert(path_lookup_key(p), p.clone());
+        if let Some(name) = plain_file_name(p) {
+            by_name.entry(name).or_default().push(p.clone());
+        }
     }
     let mut issues: HashMap<String, Vec<String>> = HashMap::new();
-    let mut row_paths = HashMap::new();
-    let resolved: Vec<_> = rows
-        .values()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(|row| (row, checked(Path::new(&row.rollout_path), &roots)))
-        .collect();
-    for (row, result) in resolved {
-        match result {
-            Ok(p) => {
-                paths.insert(p.clone());
-                row_paths.insert(row.id.clone(), p);
-            }
-            Err(e) => {
-                let matches = Path::new(&row.rollout_path)
-                    .file_name()
-                    .and_then(|n| by_name.get(n));
-                if let Some(v) = matches.filter(|v| v.len() == 1) {
-                    row_paths.insert(row.id.clone(), v[0].clone());
-                } else {
-                    issues
-                        .entry(row.id.clone())
-                        .or_default()
-                        .push(e.to_string());
+    let mut row_paths = HashMap::with_capacity(rows.len());
+    let mut unresolved = Vec::new();
+    for row in rows.values() {
+        let raw = Path::new(&row.rollout_path);
+        let plain = plain_rollout_path(raw);
+        if let Some(p) = by_key.get(&path_lookup_key(&plain)) {
+            row_paths.insert(row.id.clone(), p.clone());
+        } else if let Some(p) = by_key.get(&path_lookup_key(&compressed_rollout_path(&plain))) {
+            row_paths.insert(row.id.clone(), p.clone());
+        } else {
+            unresolved.push(row);
+        }
+    }
+    if !unresolved.is_empty() {
+        let resolved: Vec<_> = unresolved
+            .into_par_iter()
+            .map(|row| (row, resolve_rollout(Path::new(&row.rollout_path), &roots)))
+            .collect();
+        for (row, result) in resolved {
+            match result {
+                Ok(p) => {
+                    paths.insert(p.clone());
+                    row_paths.insert(row.id.clone(), p);
+                }
+                Err(e) => {
+                    let matches =
+                        plain_file_name(Path::new(&row.rollout_path)).and_then(|n| by_name.get(&n));
+                    if let Some(v) = matches.filter(|v| v.len() == 1) {
+                        row_paths.insert(row.id.clone(), v[0].clone());
+                    } else {
+                        issues
+                            .entry(row.id.clone())
+                            .or_default()
+                            .push(e.to_string());
+                    }
                 }
             }
         }
@@ -593,6 +919,12 @@ pub fn catalog(settings: &Settings) -> Result<Catalog> {
     for (p, result) in scanned {
         match result {
             Ok(f) => {
+                if duplicate_siblings.contains(&f.path) {
+                    issues
+                        .entry(f.owner.clone())
+                        .or_default()
+                        .push("Both plain and compressed history files exist".into());
+                }
                 if physical.insert(f.physical.clone(), files.len()).is_some() {
                     global.push("Duplicate physical history ID".into());
                 }
@@ -633,15 +965,15 @@ pub fn catalog(settings: &Settings) -> Result<Catalog> {
         link(p, &id);
     }
     for f in &files {
-        let m = &f.record["payload"];
-        link(parent(&m["source"]), &f.owner);
+        link(f.parent.clone(), &f.owner);
         if rows.get(&f.owner).is_some_and(|r| r.subagent) {
-            link(m["parent_thread_id"].as_str().map(str::to_owned), &f.owner);
+            link(f.parent_thread_id.clone(), &f.owner);
         }
-        if let Some(base) = m.get("history_base").filter(|v| !v.is_null())
-            && !base["thread_id"]
-                .as_str()
-                .is_some_and(|id| physical.contains_key(id))
+        if f.has_history_base
+            && !f
+                .history_base
+                .as_ref()
+                .is_some_and(|b| physical.contains_key(&b.thread_id))
         {
             issues
                 .entry(f.owner.clone())
@@ -657,18 +989,18 @@ pub fn catalog(settings: &Settings) -> Result<Catalog> {
             continue;
         }
         if let Some(f) = row_paths.get(&row.id).and_then(|p| by_path.get(p)) {
-            let m = &f.record["payload"];
-            let p = m["forked_from_id"]
-                .as_str()
+            let p = f
+                .forked_from_id
+                .as_deref()
                 .filter(|p| *p != row.id)
                 .or_else(|| {
-                    m["history_base"]["thread_id"]
-                        .as_str()
-                        .and_then(|id| physical.get(id))
+                    f.history_base
+                        .as_ref()
+                        .and_then(|b| physical.get(&b.thread_id))
                         .map(|&i| files[i].owner.as_str())
                         .filter(|p| *p != row.id)
                 })
-                .or_else(|| m["session_id"].as_str().filter(|p| *p != row.id))
+                .or_else(|| f.session_id.as_deref().filter(|p| *p != row.id))
                 .filter(|p| !p.is_empty());
             if let Some(p) = p {
                 graph
@@ -733,7 +1065,7 @@ pub fn catalog(settings: &Settings) -> Result<Catalog> {
         let forked_from = row_paths
             .get(&root)
             .and_then(|p| by_path.get(p))
-            .and_then(|f| f.record["payload"]["forked_from_id"].as_str())
+            .and_then(|f| f.forked_from_id.as_deref())
             .filter(|id| !id.is_empty() && *id != root)
             .map(str::to_owned);
         let mut problems = global.clone();

@@ -5,27 +5,48 @@ use serde::{
 };
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io::{BufReader, Read},
     rc::Rc,
 };
 
+const MAX_LEAF_CAPTURE: usize = 64 * 1024;
+
+#[derive(Default)]
+struct Tracker {
+    position: Cell<u64>,
+    last_byte: Cell<Option<u8>>,
+    capture: RefCell<Option<Vec<u8>>>,
+    overflowed: Cell<bool>,
+}
 struct Counting<R> {
     reader: R,
-    position: Rc<Cell<u64>>,
+    tracker: Rc<Tracker>,
 }
 impl<R: Read> Read for Counting<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let n = self.reader.read(buffer)?;
-        self.position.set(self.position.get() + n as u64);
+        if n > 0 {
+            self.tracker
+                .position
+                .set(self.tracker.position.get() + n as u64);
+            self.tracker.last_byte.set(Some(buffer[n - 1]));
+            if let Some(captured) = self.tracker.capture.borrow_mut().as_mut() {
+                if captured.len() + n <= MAX_LEAF_CAPTURE {
+                    captured.extend_from_slice(&buffer[..n]);
+                } else {
+                    self.tracker.overflowed.set(true);
+                }
+            }
+        }
         Ok(n)
     }
 }
 struct Leaf {
     value: Value,
     begin: u64,
-    end: u64,
+    raw: Option<Vec<u8>>,
 }
 #[derive(Default)]
 struct Fields {
@@ -35,7 +56,8 @@ struct Fields {
 struct Object<'a> {
     path: String,
     fields: &'a mut Fields,
-    position: Rc<Cell<u64>>,
+    tracker: Rc<Tracker>,
+    descend_payload: bool,
 }
 impl<'de> DeserializeSeed<'de> for Object<'_> {
     type Value = ();
@@ -51,15 +73,60 @@ impl<'de> Visitor<'de> for Object<'_> {
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a metadata object")
     }
-    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
-        if self.path == "payload.history_base" {
-            Ok(())
-        } else {
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        if self.path.is_empty() {
             Err(E::custom("Expected metadata object"))
+        } else {
+            Ok(())
+        }
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        if self.path.is_empty() {
+            Err(E::custom("Expected metadata object"))
+        } else {
+            Ok(())
+        }
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        if self.path.is_empty() {
+            Err(E::custom("Expected metadata object"))
+        } else {
+            Ok(())
+        }
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> {
+        if self.path.is_empty() {
+            Err(E::custom("Expected metadata object"))
+        } else {
+            Ok(())
+        }
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        if self.path.is_empty() {
+            Err(E::custom("Expected metadata object"))
+        } else {
+            Ok(())
+        }
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<(), A::Error> {
+        if self.path.is_empty() {
+            return Err(serde::de::Error::custom("Expected metadata object"));
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
+        if self.path.is_empty() {
+            Err(E::custom("Expected metadata object"))
+        } else {
+            Ok(())
         }
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-        let insertion = self.position.get();
+        let insertion = self.tracker.position.get();
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
             if !seen.insert(key.clone()) {
@@ -70,14 +137,17 @@ impl<'de> Visitor<'de> for Object<'_> {
             } else {
                 format!("{}.{}", self.path, key)
             };
-            if matches!(
-                path.as_str(),
-                "payload" | "payload.thread_settings" | "payload.history_base"
-            ) {
+            if self.descend_payload
+                && matches!(
+                    path.as_str(),
+                    "payload" | "payload.thread_settings" | "payload.history_base"
+                )
+            {
                 map.next_value_seed(Object {
                     path,
                     fields: self.fields,
-                    position: self.position.clone(),
+                    tracker: self.tracker.clone(),
+                    descend_payload: true,
                 })?;
             } else if matches!(
                 path.as_str(),
@@ -90,16 +160,18 @@ impl<'de> Visitor<'de> for Object<'_> {
                     | "payload.history_base.end_byte_offset"
                     | "payload.history_base.end_ordinal_exclusive"
             ) {
-                let begin = self.position.get().saturating_sub(1);
+                let (begin, initial) = match self.tracker.last_byte.get() {
+                    Some(byte) if self.tracker.position.get() > 0 => {
+                        (self.tracker.position.get() - 1, vec![byte])
+                    }
+                    _ => (self.tracker.position.get(), Vec::new()),
+                };
+                self.tracker.overflowed.set(false);
+                *self.tracker.capture.borrow_mut() = Some(initial);
                 let value = map.next_value::<Value>()?;
-                self.fields.leaves.insert(
-                    path,
-                    Leaf {
-                        value,
-                        begin,
-                        end: self.position.get(),
-                    },
-                );
+                let raw = self.tracker.capture.borrow_mut().take().unwrap_or_default();
+                let raw = (!self.tracker.overflowed.get()).then_some(raw);
+                self.fields.leaves.insert(path, Leaf { value, begin, raw });
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -114,11 +186,13 @@ impl Fields {
     fn value(&self, path: &str) -> &Value {
         self.leaves.get(path).map_or(&Value::Null, |v| &v.value)
     }
-    fn patch(&self, file: &Rollout, start: u64, path: &str, new: Value) -> Result<Patch> {
+    fn patch(&self, start: u64, path: &str, new: Value) -> Result<Patch> {
         let leaf = self.leaves.get(path).ok_or("Missing metadata field")?;
-        let mut raw = vec![0; (leaf.end - leaf.begin).try_into()?];
-        crate::platform::read_exact_at(&file.file, &mut raw, start + leaf.begin)?;
-        let colon = memchr::memchr(b':', &raw).ok_or("Missing metadata colon")?;
+        let raw = leaf
+            .raw
+            .as_deref()
+            .ok_or("Oversized metadata token cannot be patched")?;
+        let colon = memchr::memchr(b':', raw).ok_or("Missing metadata colon")?;
         let begin = colon
             + 1
             + raw[colon + 1..]
@@ -138,46 +212,48 @@ impl Fields {
         })
     }
 }
-fn fields(file: &Rollout, start: u64, end: u64) -> Result<Fields> {
-    let position = Rc::new(Cell::new(0));
+fn fields_reader<R: Read>(reader: R, descend_payload: bool) -> Result<Fields> {
+    let tracker = Rc::new(Tracker::default());
     let reader = Counting {
-        reader: BufReader::with_capacity(
-            128 * 1024,
-            crate::platform::ReadRange {
-                file: &file.file,
-                offset: start,
-                end,
-            },
-        ),
-        position: position.clone(),
+        reader: BufReader::with_capacity(128 * 1024, reader),
+        tracker: tracker.clone(),
     };
     let mut parser = serde_json::Deserializer::from_reader(reader);
     let mut fields = Fields::default();
     Object {
         path: String::new(),
         fields: &mut fields,
-        position,
+        tracker,
+        descend_payload,
     }
     .deserialize(&mut parser)?;
     parser.end()?;
     Ok(fields)
 }
 
-pub fn ordinal(file: &Rollout, start: u64, end: u64) -> Result<Option<i64>> {
-    Ok(fields(file, start, end)?.value("ordinal").as_i64())
+pub fn ordinal_reader<R: Read>(reader: R) -> Result<Option<i64>> {
+    Ok(fields_reader(reader, false)?.value("ordinal").as_i64())
 }
 
-pub fn scan(file: &Rollout, start: u64, end: u64, provider: Option<&str>) -> Result<Scan> {
-    let fields = fields(file, start, end)?;
+pub fn ordinal(file: &Rollout, start: u64, end: u64) -> Result<Option<i64>> {
+    ordinal_reader(crate::platform::ReadRange {
+        file: &file.file,
+        offset: start,
+        end,
+    })
+}
+
+pub fn scan_reader<R: Read>(reader: R, start: u64, provider: Option<&str>) -> Result<Scan> {
+    let fields = fields_reader(reader, true)?;
     let mut scan = Scan {
         patches: vec![],
         bases: vec![],
+        logical_size: 0,
     };
     if fields.value("type") == "session_meta" {
         if let Some(provider) = provider.filter(|p| fields.value("payload.model_provider") != *p) {
             if fields.leaves.contains_key("payload.model_provider") {
                 scan.patches.push(fields.patch(
-                    file,
                     start,
                     "payload.model_provider",
                     json!(provider),
@@ -216,7 +292,6 @@ pub fn scan(file: &Rollout, start: u64, end: u64, provider: Option<&str>) -> Res
                     .as_i64()
                     .ok_or("Invalid history ordinal")?,
                 patch: fields.patch(
-                    file,
                     start,
                     "payload.history_base.end_byte_offset",
                     fields.value("payload.history_base.end_byte_offset").clone(),
@@ -233,10 +308,22 @@ pub fn scan(file: &Rollout, start: u64, end: u64, provider: Option<&str>) -> Res
         }
         if fields.value(key) != provider {
             scan.patches
-                .push(fields.patch(file, start, key, json!(provider))?);
+                .push(fields.patch(start, key, json!(provider))?);
         }
     }
     Ok(scan)
+}
+
+pub fn scan(file: &Rollout, start: u64, end: u64, provider: Option<&str>) -> Result<Scan> {
+    scan_reader(
+        crate::platform::ReadRange {
+            file: &file.file,
+            offset: start,
+            end,
+        },
+        start,
+        provider,
+    )
 }
 
 #[cfg(test)]

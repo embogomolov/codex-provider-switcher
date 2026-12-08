@@ -25,7 +25,7 @@ fn run() -> Result<()> {
     let mut yes = false;
     let mut workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(16);
+        .min(32);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -64,7 +64,7 @@ fn run() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Codex Provider Switcher — standalone Rust / Windows + macOS\n\nNo arguments: interactive TUI\n--home PATH             Codex home (default CODEX_HOME or ~/.codex)\n--list / --list-json     Read-only conversations and forks\n--plan-json / --audit    Read-only migration plan / aggregate timings\n--apply                 Migrate selected conversations and config.toml\n--recover               Recover/clean up an interrupted transaction\n--provider ID           Registered target provider\n--select ID             Select a conversation or its subagent (repeatable)\n--all                   All nonarchived conversations and their subagents\n--workers 1..32         Parallel workers (default up to 16)\n--yes                   Required for noninteractive writes\n\nClose Codex before writing. No model requests are sent."
+                    "Codex Provider Switcher — standalone Rust / Windows + macOS\n\nNo arguments: interactive TUI\n--home PATH             Codex home (default CODEX_HOME or ~/.codex)\n--list / --list-json     Read-only conversations and forks\n--plan-json / --audit    Read-only migration plan / aggregate timings\n--apply                 Migrate selected conversations and config.toml\n--recover               Recover/clean up an interrupted transaction\n--provider ID           Registered target provider\n--select ID             Select a conversation or its subagent (repeatable)\n--all                   All nonarchived conversations and their subagents\n--workers 1..32         Parallel workers (default up to 32)\n--yes                   Required for noninteractive writes\n\nClose Codex before writing. No model requests are sent."
                 );
                 return Ok(());
             }

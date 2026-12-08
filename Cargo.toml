@@ -1,6 +1,6 @@
 [package]
 name = "codex-provider-switcher"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -21,6 +21,7 @@ unicode-width = "0.2"
 filetime = "0.2"
 regex = "1"
 url = "2"
+zstd = { version = "0.13", features = ["zstdmt"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 

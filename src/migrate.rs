@@ -29,6 +29,10 @@ pub struct PlanFile {
     #[serde(default)]
     pub has_ordinals: bool,
     #[serde(default)]
+    pub compressed: bool,
+    #[serde(default)]
+    pub logical_size: Option<u64>,
+    #[serde(default)]
     pub inplace: bool,
     #[serde(default)]
     pub bounded: bool,
@@ -38,22 +42,52 @@ pub struct PlanFile {
     pub original: String,
     #[serde(default)]
     pub prepared_mtime: Option<i64>,
+    #[serde(default)]
+    pub prepared_size: Option<u64>,
     #[serde(skip)]
     ends: Vec<u64>,
     #[serde(skip)]
     shifts: Vec<i64>,
 }
 impl PlanFile {
+    pub fn logical_size(&self) -> u64 {
+        self.logical_size.unwrap_or(self.stamp.size)
+    }
+    pub fn output_logical_size(&self) -> Result<u64> {
+        self.map(self.logical_size())
+    }
+    pub fn estimated_staged_bytes(&self) -> Result<u64> {
+        if self.inplace {
+            return Ok(0);
+        }
+        let out = self.output_logical_size()?;
+        if self.compressed {
+            let growth = out.saturating_sub(self.logical_size());
+            let margin = (self.stamp.size / 10).max(4096);
+            return self
+                .stamp
+                .size
+                .checked_add(growth)
+                .and_then(|v| v.checked_add(margin))
+                .ok_or_else(|| "Staged size overflow".into());
+        }
+        Ok(if self.bounded {
+            out.min(crate::transfer::BATCH)
+        } else {
+            out
+        })
+    }
     pub(crate) fn map_init(&mut self) -> Result<()> {
         self.patches.sort_by_key(|p| p.start);
         self.ends.clear();
         self.shifts.clear();
         let mut delta = 0i64;
         let mut end = 0;
+        let size = self.logical_size();
         for p in &self.patches {
             if p.start < end
                 || p.end < p.start
-                || p.end > self.stamp.size
+                || p.end > size
                 || p.old.len() as u64 != p.end - p.start
             {
                 return Err("Invalid/overlapping patch".into());
@@ -66,7 +100,7 @@ impl PlanFile {
         Ok(())
     }
     pub(crate) fn map(&self, offset: u64) -> Result<u64> {
-        if offset > self.stamp.size {
+        if offset > self.logical_size() {
             return Err("Offset outside rollout".into());
         }
         let i = self.ends.partition_point(|&e| e <= offset);
@@ -324,110 +358,9 @@ fn file_ordinals(
     }
     Ok(found)
 }
-pub fn plan_files(
-    infos: &[&Header],
-    selected: &HashSet<String>,
-    writable: &HashSet<String>,
-    provider: &str,
-) -> Result<Vec<PlanFile>> {
-    let mut files: Vec<_> = infos
-        .par_iter()
-        .map(|h| {
-            let scan = engine::scan(
-                &app::path_string(&h.path),
-                selected.contains(&h.owner).then_some(provider),
-            )?;
-            if !h.stamp.same(&app::stamp(&h.path)?) {
-                return Err("Rollout changed during scan".into());
-            }
-            let mut p = PlanFile {
-                path: app::path_string(&h.path),
-                physical: h.physical.clone(),
-                stamp: h.stamp.clone(),
-                patches: scan.patches,
-                bases: scan.bases,
-                has_ordinals: h.record.get("ordinal").is_some(),
-                inplace: false,
-                bounded: false,
-                temp: String::new(),
-                original: String::new(),
-                prepared_mtime: None,
-                ends: vec![],
-                shifts: vec![],
-            };
-            p.map_init()?;
-            Ok(p)
-        })
-        .collect::<Result<_>>()?;
-    let by_id: HashMap<_, _> = files
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.physical.clone(), i))
-        .collect();
-    let mut dependencies = vec![0; files.len()];
-    let mut children = vec![vec![]; files.len()];
-    for (i, f) in files.iter().enumerate() {
-        let parents: BTreeSet<_> = f.bases.iter().map(|b| b.physical.clone()).collect();
-        dependencies[i] = parents.len();
-        for p in parents {
-            let &j = by_id.get(&p).ok_or("Missing referenced history")?;
-            children[j].push(i);
-        }
-    }
-    let mut ready: VecDeque<_> = dependencies
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n == 0)
-        .map(|(i, _)| i)
-        .collect();
-    let mut count = 0;
-    // Cache each parent's map/ordinal repairs across children, rather than reopening it per edge.
-    let mut maps = HashMap::new();
-    let mut repaired: HashMap<(usize, i64), u64> = HashMap::new();
-    while let Some(i) = ready.pop_front() {
-        for base in files[i].bases.clone() {
-            let j = by_id[&base.physical];
-            if let std::collections::hash_map::Entry::Vacant(e) = maps.entry(j) {
-                e.insert(engine::Rollout::open(&files[j].path)?);
-            }
-            let raw = &maps[&j];
-            let expected = files[j].has_ordinals.then_some(base.ordinal - 1);
-            let mut offset = base.offset;
-            if !file_matches(raw, offset as i64, expected, false)? {
-                let n = expected.ok_or("Invalid history_base without ordinal evidence")?;
-                offset = if let Some(v) = repaired.get(&(j, n)) {
-                    *v
-                } else {
-                    let v = file_ordinals(raw, &HashSet::from([n]))?[&n].1;
-                    repaired.insert((j, n), v);
-                    v
-                };
-            }
-            let new = files[j].map(offset)?;
-            if new != base.offset {
-                if !writable.contains(&files[i].physical) {
-                    return Err(
-                        "Referenced ancestor needs history repair; select it explicitly".into(),
-                    );
-                }
-                let mut p = base.patch;
-                p.new = new.to_string().into_bytes();
-                files[i].patches.push(p);
-            }
-        }
-        files[i].map_init()?;
-        count += 1;
-        for &child in &children[i] {
-            dependencies[child] -= 1;
-            if dependencies[child] == 0 {
-                ready.push_back(child);
-            }
-        }
-    }
-    if count != files.len() {
-        return Err("Cyclic history_base".into());
-    }
-    Ok(files)
+struct Pending {
+    index: Index,
+    ordinals: Vec<Option<i64>>,
 }
 fn spec(table: &str) -> Option<&'static [&'static str]> {
     match table {
@@ -436,7 +369,11 @@ fn spec(table: &str) -> Option<&'static [&'static str]> {
         _ => None,
     }
 }
-pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> {
+fn load_pending_indices(
+    database: &Path,
+    infos: &[&Header],
+    writable: &HashSet<String>,
+) -> Result<HashMap<String, Vec<Pending>>> {
     let db = app::read_db(&database.join("thread_history_1.sqlite"))?;
     db.execute_batch("BEGIN")?;
     let tables = app::tables(&db)?;
@@ -450,15 +387,15 @@ pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> 
         }
         schema.insert(t.clone(), c);
     }
-    struct Pending {
-        index: Index,
-        ordinals: Vec<Option<i64>>,
-    }
     let mut pending: HashMap<String, Vec<Pending>> = HashMap::new();
-    let selected: HashMap<_, _> = files
+    let selected: HashMap<_, _> = infos
         .iter()
-        .map(|f| (f.physical.as_str(), f.has_ordinals))
+        .filter(|h| writable.contains(&h.physical))
+        .map(|h| (h.physical.as_str(), h.has_ordinal))
         .collect();
+    if selected.is_empty() {
+        return Ok(pending);
+    }
     // One bound JSON array avoids SQLite's parameter limit and lets its existing
     // thread_id indexes skip unrelated histories without changing the database.
     let selected_ids = serde_json::to_string(&selected.keys().collect::<Vec<_>>())?;
@@ -508,15 +445,299 @@ pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> 
             });
         }
     }
-    let mut jobs = vec![];
-    for f in files {
-        if let Some(p) = pending.remove(&f.physical) {
-            jobs.push((f, p));
+    Ok(pending)
+}
+struct CompressedResult {
+    index_matched: Vec<bool>,
+    base_matched: HashMap<(u64, Option<i64>), bool>,
+}
+fn plan_files_and_indices(
+    database: &Path,
+    infos: &[&Header],
+    selected: &HashSet<String>,
+    writable: &HashSet<String>,
+    provider: &str,
+) -> Result<(Vec<PlanFile>, Vec<Index>)> {
+    let mut pending = load_pending_indices(database, infos, writable)?;
+    let header_by_id: HashMap<&str, &Header> =
+        infos.iter().map(|&h| (h.physical.as_str(), h)).collect();
+    let mut pre_base_queries: HashMap<&str, Vec<(u64, Option<i64>)>> = HashMap::new();
+    for h in infos {
+        if let Some(base) = &h.history_base
+            && let Some(off) = base.end_byte_offset
+            && let Some(&parent) = header_by_id.get(base.thread_id.as_str())
+            && parent.compressed
+        {
+            let expected = if parent.has_ordinal {
+                base.end_ordinal_exclusive.map(|o| o - 1)
+            } else {
+                None
+            };
+            pre_base_queries
+                .entry(parent.physical.as_str())
+                .or_default()
+                .push((off, expected));
+        }
+    }
+
+    // Schedule largest files first so huge compressed rollouts start at t=0.
+    let mut order: Vec<usize> = (0..infos.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(infos[i].stamp.size));
+
+    let scanned: Vec<(usize, PlanFile, Option<CompressedResult>)> = order
+        .into_par_iter()
+        .map(|idx| -> Result<_> {
+            let h = infos[idx];
+            let target_provider = selected.contains(&h.owner).then_some(provider);
+            let (scan, comp_result) = if h.compressed {
+                let mut queries = Vec::new();
+                if let Some(list) = pending.get(&h.physical) {
+                    for p in list {
+                        for (i, &v) in p.index.old.iter().enumerate() {
+                            let Some(v) = v else {
+                                continue;
+                            };
+                            let start = p.index.columns[i] == "rollout_byte_offset";
+                            let n = p.ordinals[i].map(|n| {
+                                if p.index.columns[i] == "next_rollout_byte_offset" {
+                                    n - 1
+                                } else {
+                                    n
+                                }
+                            });
+                            queries.push(engine::OffsetQuery {
+                                offset: v,
+                                ordinal: n,
+                                start,
+                            });
+                        }
+                    }
+                }
+                let n_index = queries.len();
+                let base_pairs = pre_base_queries
+                    .get(h.physical.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                for &(off, ord) in &base_pairs {
+                    queries.push(engine::OffsetQuery {
+                        offset: i64::try_from(off).unwrap_or(-1),
+                        ordinal: ord,
+                        start: false,
+                    });
+                }
+                let inspected = engine::inspect_compressed(
+                    &app::path_string(&h.path),
+                    target_provider,
+                    &queries,
+                )?;
+                let mut base_matched = HashMap::with_capacity(base_pairs.len());
+                for (k, pair) in base_pairs.into_iter().enumerate() {
+                    base_matched.insert(pair, inspected.matched[n_index + k]);
+                }
+                let index_matched = inspected.matched[..n_index].to_vec();
+                (
+                    inspected.scan,
+                    Some(CompressedResult {
+                        index_matched,
+                        base_matched,
+                    }),
+                )
+            } else {
+                (
+                    engine::scan(&app::path_string(&h.path), target_provider)?,
+                    None,
+                )
+            };
+            if !h.stamp.same(&app::stamp(&h.path)?) {
+                return Err("Rollout changed during scan".into());
+            }
+            let mut p = PlanFile {
+                path: app::path_string(&h.path),
+                physical: h.physical.clone(),
+                stamp: h.stamp.clone(),
+                patches: scan.patches,
+                bases: scan.bases,
+                has_ordinals: h.has_ordinal,
+                compressed: h.compressed,
+                logical_size: h.compressed.then_some(scan.logical_size),
+                inplace: false,
+                bounded: false,
+                temp: String::new(),
+                original: String::new(),
+                prepared_mtime: None,
+                prepared_size: None,
+                ends: vec![],
+                shifts: vec![],
+            };
+            p.map_init()?;
+            Ok((idx, p, comp_result))
+        })
+        .collect::<Result<_>>()?;
+
+    let mut ordered = scanned;
+    ordered.sort_by_key(|(idx, _, _)| *idx);
+    let mut files = Vec::with_capacity(ordered.len());
+    let mut comp_results: Vec<Option<CompressedResult>> = Vec::with_capacity(ordered.len());
+    for (_, p, c) in ordered {
+        files.push(p);
+        comp_results.push(c);
+    }
+
+    let by_id: HashMap<_, _> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.physical.clone(), i))
+        .collect();
+    let mut dependencies = vec![0; files.len()];
+    let mut children = vec![vec![]; files.len()];
+    for (i, f) in files.iter().enumerate() {
+        let parents: BTreeSet<_> = f.bases.iter().map(|b| b.physical.clone()).collect();
+        dependencies[i] = parents.len();
+        for p in parents {
+            let &j = by_id.get(&p).ok_or("Missing referenced history")?;
+            children[j].push(i);
+        }
+    }
+    let mut ready: VecDeque<_> = dependencies
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n == 0)
+        .map(|(i, _)| i)
+        .collect();
+    let mut count = 0;
+    // Cache each parent's map/ordinal repairs across children, rather than reopening it per edge.
+    let mut maps = HashMap::new();
+    let mut repaired: HashMap<(usize, i64), u64> = HashMap::new();
+    while let Some(i) = ready.pop_front() {
+        for base in files[i].bases.clone() {
+            let j = by_id[&base.physical];
+            let expected = files[j].has_ordinals.then_some(base.ordinal - 1);
+            let mut offset = base.offset;
+            if files[j].compressed {
+                let matched = comp_results[j]
+                    .as_ref()
+                    .and_then(|c| c.base_matched.get(&(base.offset, expected)).copied());
+                let matched = match matched {
+                    Some(v) => v,
+                    None => {
+                        let q = engine::OffsetQuery {
+                            offset: i64::try_from(base.offset).unwrap_or(-1),
+                            ordinal: expected,
+                            start: false,
+                        };
+                        engine::inspect_compressed(&files[j].path, None, &[q])?.matched[0]
+                    }
+                };
+                if !matched {
+                    let n = expected.ok_or("Invalid history_base without ordinal evidence")?;
+                    offset = if let Some(v) = repaired.get(&(j, n)) {
+                        *v
+                    } else {
+                        let v =
+                            engine::file_ordinals_compressed(&files[j].path, &HashSet::from([n]))?
+                                [&n]
+                                .1;
+                        repaired.insert((j, n), v);
+                        v
+                    };
+                }
+            } else {
+                if let std::collections::hash_map::Entry::Vacant(e) = maps.entry(j) {
+                    e.insert(engine::Rollout::open(&files[j].path)?);
+                }
+                let raw = &maps[&j];
+                if !file_matches(raw, offset as i64, expected, false)? {
+                    let n = expected.ok_or("Invalid history_base without ordinal evidence")?;
+                    offset = if let Some(v) = repaired.get(&(j, n)) {
+                        *v
+                    } else {
+                        let v = file_ordinals(raw, &HashSet::from([n]))?[&n].1;
+                        repaired.insert((j, n), v);
+                        v
+                    };
+                }
+            }
+            let new = files[j].map(offset)?;
+            if new != base.offset {
+                if !writable.contains(&files[i].physical) {
+                    return Err(
+                        "Referenced ancestor needs history repair; select it explicitly".into(),
+                    );
+                }
+                let mut p = base.patch;
+                p.new = new.to_string().into_bytes();
+                files[i].patches.push(p);
+            }
+        }
+        files[i].map_init()?;
+        count += 1;
+        for &child in &children[i] {
+            dependencies[child] -= 1;
+            if dependencies[child] == 0 {
+                ready.push_back(child);
+            }
+        }
+    }
+    if count != files.len() {
+        return Err("Cyclic history_base".into());
+    }
+
+    let mut jobs = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        if writable.contains(&f.physical)
+            && let Some(p) = pending.remove(&f.physical)
+        {
+            jobs.push((f, p, comp_results[i].take()));
         }
     }
     let result: Vec<Vec<Index>> = jobs
         .into_par_iter()
-        .map(|(f, mut list)| {
+        .map(|(f, mut list, comp)| {
+            if f.compressed {
+                let matched = comp
+                    .as_ref()
+                    .map(|c| c.index_matched.as_slice())
+                    .unwrap_or(&[]);
+                let mut q_idx = 0usize;
+                let mut needed = HashSet::new();
+                let mut repairs = Vec::new();
+                for (j, p) in list.iter_mut().enumerate() {
+                    for (i, &v) in p.index.old.iter().enumerate() {
+                        let Some(v) = v else {
+                            continue;
+                        };
+                        let start = p.index.columns[i] == "rollout_byte_offset";
+                        let n = p.ordinals[i].map(|n| {
+                            if p.index.columns[i] == "next_rollout_byte_offset" {
+                                n - 1
+                            } else {
+                                n
+                            }
+                        });
+                        if matched[q_idx] {
+                            p.index.new[i] = Some(f.map(v as u64)? as i64);
+                        } else {
+                            let n = n.ok_or("Invalid index without ordinal evidence")?;
+                            needed.insert(n);
+                            repairs.push((j, i, n, start));
+                            p.index.repaired = true;
+                        }
+                        q_idx += 1;
+                    }
+                }
+                if !needed.is_empty() {
+                    let resolved = engine::file_ordinals_compressed(&f.path, &needed)?;
+                    for (j, i, n, start) in repairs {
+                        let (a, b) = resolved[&n];
+                        list[j].index.new[i] = Some(f.map(if start { a } else { b })? as i64);
+                    }
+                }
+                return Ok(list
+                    .into_iter()
+                    .map(|p| p.index)
+                    .filter(|u| u.old != u.new)
+                    .collect());
+            }
             let raw = engine::Rollout::open(&f.path)?;
             let mut needed = HashSet::new();
             let mut repairs = vec![];
@@ -559,7 +780,7 @@ pub fn index_updates(database: &Path, files: &[PlanFile]) -> Result<Vec<Index>> 
                 .collect())
         })
         .collect::<Result<_>>()?;
-    Ok(result.into_iter().flatten().collect())
+    Ok((files, result.into_iter().flatten().collect()))
 }
 fn check_rows(db: &Connection, rows: &[Row], provider: Option<&str>) -> Result<()> {
     let mut q = db.prepare_cached(
@@ -640,8 +861,10 @@ fn apply_indices(db: &Connection, indices: &[Index], restore: bool) -> Result<()
 fn journal_write(home: &Path, j: &Journal) -> Result<()> {
     app::atomic_write(&home.join(app::JOURNAL), &serde_json::to_vec(j)?)
 }
-fn config_write(settings: &Settings, old: &[u8], new: &[u8]) -> Result<()> {
-    app::ensure_closed()?;
+fn config_write(settings: &Settings, old: &[u8], new: &[u8], check_closed: bool) -> Result<()> {
+    if check_closed {
+        app::ensure_closed()?;
+    }
     let path = settings.home.join("config.toml");
     if fs::read(&path)? != old {
         return Err("Configuration changed outside migration".into());
@@ -682,8 +905,10 @@ fn inplace(file: &PlanFile, restore: bool) -> Result<()> {
     drop(f);
     app::restore_times(Path::new(&file.path), &file.stamp)
 }
-fn cleanup_committed(home: &Path, files: &[PlanFile]) -> Result<()> {
-    app::ensure_closed()?;
+fn cleanup_committed(home: &Path, files: &[PlanFile], check_closed: bool) -> Result<()> {
+    if check_closed {
+        app::ensure_closed()?;
+    }
     for f in files {
         app::remove(Path::new(&f.temp))?;
         app::remove(Path::new(&f.original))?;
@@ -694,18 +919,23 @@ fn cleanup_committed(home: &Path, files: &[PlanFile]) -> Result<()> {
     app::remove(&home.join(app::JOURNAL))
 }
 pub fn recover(settings: &Settings) -> Result<bool> {
+    recover_inner(settings, true)
+}
+fn recover_inner(settings: &Settings, check_closed: bool) -> Result<bool> {
     let path = settings.home.join(app::JOURNAL);
     if !path.exists() {
         return Ok(false);
     }
-    app::ensure_closed()?;
+    if check_closed {
+        app::ensure_closed()?;
+    }
     let mut value: Value = serde_json::from_slice(&fs::read(&path)?)?;
     if value["version"] == 2 {
         value["files"] = json!([]);
         value["indices"] = json!([]);
     }
     let mut j: Journal = serde_json::from_value(value)?;
-    if ![2, 3, 4, 5].contains(&j.version)
+    if ![2, 3, 4, 5, 6].contains(&j.version)
         || app::norm(Path::new(&j.database_dir))? != settings.database
     {
         return Err("Recovery journal version/database mismatch".into());
@@ -719,8 +949,13 @@ pub fn recover(settings: &Settings) -> Result<bool> {
         {
             return Err("Invalid journal staging path".into());
         }
+        if f.compressed && f.inplace {
+            return Err("Invalid compressed journal entry".into());
+        }
         f.map_init()?;
-        if f.bounded && (j.version != 5 || f.inplace || f.stamp.links != 1) {
+        if f.bounded
+            && (![5, 6].contains(&j.version) || f.inplace || f.compressed || f.stamp.links != 1)
+        {
             return Err("Invalid bounded transfer journal".into());
         }
     }
@@ -728,7 +963,7 @@ pub fn recover(settings: &Settings) -> Result<bool> {
         check_index(u)?;
     }
     if j.committed || j.restored {
-        cleanup_committed(&settings.home, &j.files)?;
+        cleanup_committed(&settings.home, &j.files, check_closed)?;
         return Ok(true);
     }
     let config = fs::read(settings.home.join("config.toml"))?;
@@ -770,7 +1005,13 @@ pub fn recover(settings: &Settings) -> Result<bool> {
             }
             if p.exists() {
                 let s = app::stamp(p)?;
-                if s.size != f.map(f.stamp.size)?
+                let expected_size = if f.compressed {
+                    f.prepared_size
+                        .ok_or("Missing prepared compressed size in journal")?
+                } else {
+                    f.output_logical_size()?
+                };
+                if s.size != expected_size
                     || s.mtime != f.stamp.mtime && Some(s.mtime) != f.prepared_mtime
                 {
                     return Err("Replacement rollout changed outside migration".into());
@@ -793,12 +1034,12 @@ pub fn recover(settings: &Settings) -> Result<bool> {
         app::restore_times(p, &f.stamp)?;
     }
     apply_rows(&st, &j.rows, None)?;
-    config_write(settings, &config, &j.config_old)?;
+    config_write(settings, &config, &j.config_old, check_closed)?;
     ht.commit()?;
     st.commit()?;
     j.restored = true;
     journal_write(&settings.home, &j)?;
-    cleanup_committed(&settings.home, &j.files)?;
+    cleanup_committed(&settings.home, &j.files, check_closed)?;
     Ok(true)
 }
 pub struct Plan {
@@ -848,9 +1089,10 @@ pub fn plan(
         .collect();
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, f) in data.files.iter().enumerate() {
-        if let Some(&p) = f.record["payload"]["history_base"]["thread_id"]
-            .as_str()
-            .and_then(|id| by_id.get(id))
+        if let Some(&p) = f
+            .history_base
+            .as_ref()
+            .and_then(|b| by_id.get(b.thread_id.as_str()))
         {
             children.entry(p).or_default().push(i);
         }
@@ -870,13 +1112,11 @@ pub fn plan(
     let mut scope = writable.clone();
     let mut stack: Vec<_> = scope.iter().copied().collect();
     while let Some(i) = stack.pop() {
-        if let Some(base) = data.files[i].record["payload"]
-            .get("history_base")
-            .filter(|b| !b.is_null())
-        {
-            let parent = *base["thread_id"]
-                .as_str()
-                .and_then(|id| by_id.get(id))
+        if data.files[i].has_history_base {
+            let parent = *data.files[i]
+                .history_base
+                .as_ref()
+                .and_then(|b| by_id.get(b.thread_id.as_str()))
                 .ok_or("Missing referenced history")?;
             if scope.insert(parent) {
                 stack.push(parent);
@@ -908,13 +1148,8 @@ pub fn plan(
         .iter()
         .map(|&i| data.files[i].physical.clone())
         .collect();
-    let files = plan_files(&infos, &selected, &writable, provider)?;
-    let indexed: Vec<_> = files
-        .iter()
-        .filter(|f| writable.contains(&f.physical))
-        .cloned()
-        .collect();
-    let indices = index_updates(&settings.database, &indexed)?;
+    let (files, indices) =
+        plan_files_and_indices(&settings.database, &infos, &selected, &writable, provider)?;
     Ok(Plan {
         files,
         indices,
@@ -931,10 +1166,23 @@ pub fn migrate(
     selection: Option<&Value>,
     report: &(dyn Fn(String) + Sync),
 ) -> Result<Value> {
+    migrate_inner(settings, ids, all, provider, selection, report, true)
+}
+fn migrate_inner(
+    settings: &Settings,
+    ids: &HashSet<String>,
+    all: bool,
+    provider: &str,
+    selection: Option<&Value>,
+    report: &(dyn Fn(String) + Sync),
+    check_closed: bool,
+) -> Result<Value> {
     let start = Instant::now();
     let _lock = app::lock(&settings.home)?;
-    app::ensure_closed()?;
-    recover(settings)?;
+    if check_closed {
+        app::ensure_closed()?;
+    }
+    recover_inner(settings, check_closed)?;
     // Reload config after recovery; never apply a stale settings snapshot.
     let pending = settings.new_provider.clone();
     let update_default = settings.update_default;
@@ -966,13 +1214,18 @@ pub fn migrate(
         .filter(|f| !f.patches.is_empty())
         .cloned()
         .collect();
+    // Place compressed files first (largest-first for optimal parallel scheduling),
+    // followed by plain files (which share bounded-transfer budgets).
+    files.sort_by_key(|f| (!f.compressed, std::cmp::Reverse(f.stamp.size)));
     let mut retained = 0;
     for f in &mut files {
-        f.inplace = f.stamp.links == 1 && f.patches.iter().all(|p| p.old.len() == p.new.len());
-        f.bounded = !f.inplace && f.stamp.links == 1;
-        if f.bounded && f.map(f.stamp.size)? <= crate::transfer::RETAINED - retained {
+        f.inplace = !f.compressed
+            && f.stamp.links == 1
+            && f.patches.iter().all(|p| p.old.len() == p.new.len());
+        f.bounded = !f.compressed && !f.inplace && f.stamp.links == 1;
+        if f.bounded && f.output_logical_size()? <= crate::transfer::RETAINED - retained {
             // Keep the cheaper whole-file transaction only within a fixed total budget.
-            retained += f.map(f.stamp.size)?;
+            retained += f.output_logical_size()?;
             f.bounded = false;
         }
         f.temp = format!("{}.provider-new", f.path);
@@ -1006,11 +1259,11 @@ pub fn migrate(
             };
             let bytes = if f.bounded {
                 let entry = workspace.entry(root.clone()).or_default();
-                entry.0 += f.map(f.stamp.size)?.min(crate::transfer::BATCH);
+                entry.0 += f.output_logical_size()?.min(crate::transfer::BATCH);
                 entry.1 += 1;
-                f.map(f.stamp.size)?.saturating_sub(f.stamp.size) + 8192
+                f.output_logical_size()?.saturating_sub(f.stamp.size) + 8192
             } else {
-                f.map(f.stamp.size)?
+                f.estimated_staged_bytes()?
             };
             *needed.entry(root).or_default() += bytes;
         }
@@ -1029,7 +1282,7 @@ pub fn migrate(
         );
     }
     let mut j = Journal {
-        version: 5,
+        version: 6,
         database_dir: app::path_string(&settings.database),
         provider: provider.into(),
         rows: p.rows,
@@ -1040,7 +1293,9 @@ pub fn migrate(
         committed: false,
         restored: false,
     };
-    app::ensure_closed()?;
+    if check_closed {
+        app::ensure_closed()?;
+    }
     journal_write(&settings.home, &j)?;
     let result = (|| -> Result<()> {
         report(format!(
@@ -1049,7 +1304,31 @@ pub fn migrate(
             rewritten as f64 / 1048576.,
             repaired
         ));
-        let mut begin = 0;
+        let split = j.files.partition_point(|f| f.compressed);
+        if split > 0 {
+            let total_threads = rayon::current_num_threads().max(1);
+            let n_large = j.files[..split]
+                .iter()
+                .filter(|f| f.logical_size() >= 4 * 1024 * 1024)
+                .count();
+            j.files[..split]
+                .par_iter_mut()
+                .try_for_each(|f| -> Result<()> {
+                    let mt = if f.logical_size() >= 4 * 1024 * 1024 {
+                        (total_threads / n_large.max(1)).clamp(2, 16) as u32
+                    } else if split == 1 && f.logical_size() >= 2 * 1024 * 1024 {
+                        total_threads.min(16) as u32
+                    } else {
+                        0
+                    };
+                    engine::copy_compressed(&f.path, &f.temp, &f.patches, f.logical_size(), mt)?;
+                    let staged = app::stamp(Path::new(&f.temp))?;
+                    f.prepared_mtime = Some(staged.mtime);
+                    f.prepared_size = Some(staged.size);
+                    Ok(())
+                })?;
+        }
+        let mut begin = split;
         while begin < j.files.len() {
             let mut end = begin;
             while end < j.files.len() && end - begin < 16 {
@@ -1061,7 +1340,7 @@ pub fn migrate(
                     if f.inplace {
                         Ok(0)
                     } else {
-                        f.map(f.stamp.size)
+                        f.output_logical_size()
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1089,15 +1368,22 @@ pub fn migrate(
         let st = state.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ht = history.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_rows(&st, &j.rows, None)?;
-        app::ensure_closed()?;
+        if check_closed {
+            app::ensure_closed()?;
+        }
         let changed_files: HashMap<_, _> = j.files.iter().map(|f| (f.path.as_str(), f)).collect();
         for f in &p.files {
             let changed = changed_files.get(f.path.as_str());
             if let Some(changed) = changed.filter(|f| !f.inplace) {
                 let staged = app::stamp(Path::new(&changed.temp))?;
-                if staged.size != changed.map(changed.stamp.size)?
-                    || Some(staged.mtime) != changed.prepared_mtime
-                {
+                let expected_size = if changed.compressed {
+                    changed
+                        .prepared_size
+                        .ok_or("Missing prepared compressed size")?
+                } else {
+                    changed.output_logical_size()?
+                };
+                if staged.size != expected_size || Some(staged.mtime) != changed.prepared_mtime {
                     return Err("Prepared history changed outside migration".into());
                 }
             }
@@ -1126,18 +1412,18 @@ pub fn migrate(
         })?;
         apply_indices(&ht, &j.indices, false)?;
         apply_rows(&st, &j.rows, Some(provider))?;
-        config_write(&settings, &j.config_old, &j.config_new)?;
+        config_write(&settings, &j.config_old, &j.config_new, check_closed)?;
         ht.commit()?;
         st.commit()?;
         j.committed = true;
         journal_write(&settings.home, &j)?;
         // The just-written journal is already in memory and validated. Recovery
         // still reads and validates disk journals after an interrupted process.
-        cleanup_committed(&settings.home, &j.files)?;
+        cleanup_committed(&settings.home, &j.files, check_closed)?;
         Ok(())
     })();
     if let Err(e) = result {
-        if let Err(recovery) = recover(&settings) {
+        if let Err(recovery) = recover_inner(&settings, check_closed) {
             return Err(format!(
                 "{e}; recovery stopped: {recovery}. Keep Codex closed and preserve the journal."
             )
@@ -1244,5 +1530,419 @@ mod tests {
         assert_eq!(read(), (9, None));
         change.rowid = 99;
         assert!(apply_indices(&db, std::slice::from_ref(&change), true).is_err());
+    }
+
+    fn write_zst(path: &Path, data: &[u8]) {
+        let mut out = Vec::new();
+        let mut enc =
+            zstd::stream::write::Encoder::new(&mut out, engine::COMPRESSION_LEVEL).unwrap();
+        enc.set_pledged_src_size(Some(data.len() as u64)).unwrap();
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap();
+        fs::write(path, out).unwrap();
+    }
+
+    fn read_zst(path: &Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(File::open(path).unwrap())
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn compressed_offset_validation_matches_plain_across_every_boundary() {
+        let raw =
+            b"{\"ordinal\":0}\r\n{\"ordinal\":1,\"payload\":{\"ordinal\":1}}\n{\"ordinal\":2}\n";
+        let path = std::env::temp_dir().join(format!(
+            "switcher-zstd-idx-{}.jsonl.zst",
+            std::process::id()
+        ));
+        // Split across 2 concatenated zstd frames to verify multi-frame boundaries too.
+        let mut encoded = Vec::new();
+        for part in [&raw[..18], &raw[18..]] {
+            let mut enc = zstd::stream::write::Encoder::new(&mut encoded, 3).unwrap();
+            enc.write_all(part).unwrap();
+            enc.finish().unwrap();
+        }
+        fs::write(&path, encoded).unwrap();
+
+        let mut queries = Vec::new();
+        let mut expected = Vec::new();
+        for offset in -1..=raw.len() as i64 + 1 {
+            for ordinal in [None, Some(-1), Some(0), Some(1), Some(2)] {
+                for start in [true, false] {
+                    queries.push(engine::OffsetQuery {
+                        offset,
+                        ordinal,
+                        start,
+                    });
+                    expected.push(matches(raw, offset, ordinal, start));
+                }
+            }
+        }
+        let inspected = engine::inspect_compressed(path.to_str().unwrap(), None, &queries).unwrap();
+        assert_eq!(inspected.scan.logical_size, raw.len() as u64);
+        for (i, q) in queries.iter().enumerate() {
+            assert_eq!(
+                inspected.matched[i], expected[i],
+                "offset={} ordinal={:?} start={}",
+                q.offset, q.ordinal, q.start
+            );
+        }
+        assert_eq!(
+            engine::file_ordinals_compressed(path.to_str().unwrap(), &HashSet::from([0, 1, 2]))
+                .unwrap(),
+            ordinal_positions(raw, &HashSet::from([0, 1, 2])).unwrap()
+        );
+        // Duplicate and missing ordinals must fail.
+        write_zst(&path, b"{\"ordinal\":0}\n{\"ordinal\":0}\n");
+        assert!(
+            engine::file_ordinals_compressed(path.to_str().unwrap(), &HashSet::from([0])).is_err()
+        );
+        assert!(
+            engine::file_ordinals_compressed(path.to_str().unwrap(), &HashSet::from([99])).is_err()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compressed_end_to_end_migration_fork_repair_and_recovery() {
+        let home = std::env::temp_dir().join(format!(
+            "switcher-zstd-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sessions = home.join("sessions").join("2026").join("12").join("01");
+        let archived = home.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+
+        let config_raw = concat!(
+            "model_provider = \"openai\"\n",
+            "[model_providers.my-long-proxy]\n",
+            "name = \"My Long Proxy\"\n",
+            "base_url = \"http://127.0.0.1:3000/v1\"\n",
+            "wire_api = \"responses\"\n",
+        );
+        fs::write(home.join("config.toml"), config_raw).unwrap();
+
+        let id_a = "01a20000-0000-7000-8000-000000000001";
+        let id_b = "01a20000-0000-7000-8000-000000000002";
+        let id_c = "01a20000-0000-7000-8000-000000000003";
+        let phys_c = "01a20000-0000-7000-8000-000000000099";
+        let id_d = "01a20000-0000-7000-8000-000000000004";
+
+        let a_line0 = format!(
+            "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_a}\",\"model_provider\":\"openai\"}}}}\n"
+        );
+        let a_line1 = "{\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"model_provider_id\":\"openai\"}}}\n";
+        let a_line2 = "{\"ordinal\":2,\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"text\":\"hello\"}}\n";
+        let a_raw = format!("{a_line0}{a_line1}{a_line2}");
+        let a_plain_db_path = sessions.join(format!("rollout-2026-12-01T10-00-00-{id_a}.jsonl"));
+        let a_zst_path = sessions.join(format!("rollout-2026-12-01T10-00-00-{id_a}.jsonl.zst"));
+        write_zst(&a_zst_path, a_raw.as_bytes());
+
+        // Fork B references A's uncompressed end_byte_offset right after line 1.
+        let b_base_offset = (a_line0.len() + a_line1.len()) as u64;
+        let b_line0 = format!(
+            "{{\"ordinal\":2,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_b}\",\"model_provider\":\"openai\",\"forked_from_id\":\"{id_a}\",\"history_base\":{{\"thread_id\":\"{id_a}\",\"end_byte_offset\":{b_base_offset},\"end_ordinal_exclusive\":2}}}}}}\n"
+        );
+        let b_line1 = "{\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"text\":\"fork\"}}\n";
+        let b_raw = format!("{b_line0}{b_line1}");
+        let b_plain_db_path = sessions.join(format!("rollout-2026-12-01T10-05-00-{id_b}.jsonl"));
+        let b_zst_path = sessions.join(format!("rollout-2026-12-01T10-05-00-{id_b}.jsonl.zst"));
+        write_zst(&b_zst_path, b_raw.as_bytes());
+
+        // Edited archived thread C has `_<phys_c>.jsonl.zst` stored directly in state_5.sqlite.
+        let c_raw = format!(
+            "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_c}\",\"model_provider\":\"openai\"}}}}\n"
+        );
+        let c_zst_path = archived.join(format!(
+            "rollout-2026-12-01T10-10-00-{id_c}_{phys_c}.jsonl.zst"
+        ));
+        write_zst(&c_zst_path, c_raw.as_bytes());
+
+        // Conflict thread D has both `.jsonl` and `.jsonl.zst` on disk.
+        let d_raw = format!(
+            "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_d}\",\"model_provider\":\"openai\"}}}}\n"
+        );
+        let d_plain_path = sessions.join(format!("rollout-2026-12-01T10-15-00-{id_d}.jsonl"));
+        let d_zst_path = sessions.join(format!("rollout-2026-12-01T10-15-00-{id_d}.jsonl.zst"));
+        fs::write(&d_plain_path, d_raw.as_bytes()).unwrap();
+        write_zst(&d_zst_path, d_raw.as_bytes());
+
+        let state = Connection::open(home.join("state_5.sqlite")).unwrap();
+        state
+            .execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    rollout_path TEXT NOT NULL,
+                    model_provider TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    history_mode TEXT NOT NULL DEFAULT 'paginated',
+                    title TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'cli'
+                );",
+            )
+            .unwrap();
+        for (id, path, arch, title, upd) in [
+            (id_a, &a_plain_db_path, 0, "Root A", 300),
+            (id_b, &b_plain_db_path, 0, "Fork B", 200),
+            (id_c, &c_zst_path, 1, "Edited C", 100),
+            (id_d, &d_plain_path, 0, "Conflict D", 50),
+        ] {
+            state
+                .execute(
+                    "INSERT INTO threads(id,rollout_path,model_provider,archived,history_mode,title,updated_at) VALUES(?,?,'openai',?,'paginated',?,?)",
+                    params![id, path.to_string_lossy().as_ref(), arch, title, upd],
+                )
+                .unwrap();
+        }
+        drop(state);
+
+        let history = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+        history
+            .execute_batch(
+                "CREATE TABLE thread_turns (
+                    thread_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    rollout_ordinal INTEGER NOT NULL,
+                    rollout_byte_offset INTEGER,
+                    rollout_end_ordinal INTEGER,
+                    rollout_end_byte_offset INTEGER
+                );
+                CREATE TABLE thread_history_projection_state (
+                    thread_id TEXT PRIMARY KEY,
+                    next_rollout_byte_offset INTEGER NOT NULL,
+                    next_rollout_ordinal INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+        // Deliberately store a stale byte offset (999) for A's turn start to test ordinal repair!
+        history
+            .execute(
+                "INSERT INTO thread_turns VALUES(?,?,?,?,?,?)",
+                params![id_a, "t1", 1i64, 999i64, 2i64, a_raw.len() as i64],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_history_projection_state VALUES(?,?,?)",
+                params![id_a, a_raw.len() as i64, 3i64],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_turns VALUES(?,?,?,?,?,?)",
+                params![
+                    id_b,
+                    "t1",
+                    3i64,
+                    b_line0.len() as i64,
+                    3i64,
+                    b_raw.len() as i64
+                ],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_history_projection_state VALUES(?,?,?)",
+                params![id_b, b_raw.len() as i64, 4i64],
+            )
+            .unwrap();
+        drop(history);
+
+        let settings = Settings::load(&home).unwrap();
+        let cat = app::catalog(&settings).unwrap();
+        assert_eq!(cat.groups.len(), 4);
+        assert_eq!(cat.files.len(), 4);
+        let group = |id: &str| cat.groups.iter().find(|g| g.root == id).unwrap();
+        assert!(group(id_a).issues.is_empty());
+        assert!(group(id_b).issues.is_empty());
+        assert!(group(id_c).issues.is_empty());
+        assert_eq!(group(id_b).forked_from.as_deref(), Some(id_a));
+        assert!(
+            cat.files
+                .iter()
+                .any(|f| f.owner == id_c && f.physical == phys_c && f.compressed),
+            "physical UUID must strip .jsonl.zst"
+        );
+        assert!(
+            group(id_d)
+                .issues
+                .iter()
+                .any(|s| s.contains("Both plain and compressed"))
+        );
+
+        // Switching the conflicted conversation D must fail cleanly.
+        assert!(
+            plan(
+                &settings,
+                &cat,
+                &HashSet::from([id_d.into()]),
+                "my-long-proxy"
+            )
+            .is_err()
+        );
+
+        // Save original compressed bytes and stamps before migrating A.
+        let a_orig_bytes = fs::read(&a_zst_path).unwrap();
+        let b_orig_bytes = fs::read(&b_zst_path).unwrap();
+        let a_orig_stamp = app::stamp(&a_zst_path).unwrap();
+
+        let summary = migrate_inner(
+            &settings,
+            &HashSet::from([id_a.into()]),
+            false,
+            "my-long-proxy",
+            None,
+            &|_| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary["files"], 2); // A + fork B (cursor update)
+        assert_eq!(summary["repaired_indices"], 1);
+
+        // A stayed compressed with pledged frame size and updated providers.
+        assert!(!a_plain_db_path.exists());
+        assert!(a_zst_path.exists());
+        let a_new_zst = fs::read(&a_zst_path).unwrap();
+        let a_new_dec = read_zst(&a_zst_path);
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&a_new_zst[..a_new_zst.len().min(18)]).unwrap(),
+            Some(a_new_dec.len() as u64)
+        );
+        let a_lines: Vec<&str> = std::str::from_utf8(&a_new_dec).unwrap().lines().collect();
+        let a0: Value = serde_json::from_str(a_lines[0]).unwrap();
+        let a1: Value = serde_json::from_str(a_lines[1]).unwrap();
+        assert_eq!(a0["payload"]["model_provider"], "my-long-proxy");
+        assert_eq!(
+            a1["payload"]["thread_settings"]["model_provider_id"],
+            "my-long-proxy"
+        );
+        assert_eq!(app::stamp(&a_zst_path).unwrap().mtime, a_orig_stamp.mtime);
+
+        // Fork B stayed on openai, stayed compressed, and shifted its history_base.end_byte_offset!
+        let b_new_dec = read_zst(&b_zst_path);
+        let b_lines: Vec<&str> = std::str::from_utf8(&b_new_dec).unwrap().lines().collect();
+        let b0: Value = serde_json::from_str(b_lines[0]).unwrap();
+        assert_eq!(b0["payload"]["model_provider"], "openai");
+        let expected_b_base = (a_lines[0].len() + 1 + a_lines[1].len() + 1) as u64;
+        assert_eq!(
+            b0["payload"]["history_base"]["end_byte_offset"],
+            expected_b_base
+        );
+
+        // Verify SQLite state and repaired/shifted uncompressed byte offsets.
+        let state = Connection::open(home.join("state_5.sqlite")).unwrap();
+        let prov_a: String = state
+            .query_row(
+                "SELECT model_provider FROM threads WHERE id=?",
+                [id_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let prov_b: String = state
+            .query_row(
+                "SELECT model_provider FROM threads WHERE id=?",
+                [id_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prov_a, "my-long-proxy");
+        assert_eq!(prov_b, "openai");
+        drop(state);
+
+        let history = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+        let (a_start, a_end): (i64, i64) = history
+            .query_row(
+                "SELECT rollout_byte_offset,rollout_end_byte_offset FROM thread_turns WHERE thread_id=?",
+                [id_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a_start, (a_lines[0].len() + 1) as i64);
+        assert_eq!(a_end, a_new_dec.len() as i64);
+        let a_proj: i64 = history
+            .query_row(
+                "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?",
+                [id_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_proj, a_new_dec.len() as i64);
+        let (b_start, b_end): (i64, i64) = history
+            .query_row(
+                "SELECT rollout_byte_offset,rollout_end_byte_offset FROM thread_turns WHERE thread_id=?",
+                [id_b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(b_start, (b_lines[0].len() + 1) as i64);
+        assert_eq!(b_end, b_new_dec.len() as i64);
+        drop(history);
+
+        // Simulate an interrupted v6 journal mid-commit for switching A back to openai and verify recovery!
+        let settings2 = Settings::load(&home).unwrap();
+        let cat2 = app::catalog(&settings2).unwrap();
+        let p2 = plan(&settings2, &cat2, &HashSet::from([id_a.into()]), "openai").unwrap();
+        let mut j_files: Vec<_> = p2
+            .files
+            .iter()
+            .filter(|f| !f.patches.is_empty())
+            .cloned()
+            .collect();
+        for f in &mut j_files {
+            f.temp = format!("{}.provider-new", f.path);
+            f.original = format!("{}.provider-original", f.path);
+            engine::copy_compressed(&f.path, &f.temp, &f.patches, f.logical_size(), 0).unwrap();
+            let s = app::stamp(Path::new(&f.temp)).unwrap();
+            f.prepared_mtime = Some(s.mtime);
+            f.prepared_size = Some(s.size);
+        }
+        // Simulate crash AFTER swapping A on disk (original exists, new is at path) and BEFORE DB commit.
+        app::replace(Path::new(&j_files[0].path), Path::new(&j_files[0].original)).unwrap();
+        app::replace(Path::new(&j_files[0].temp), Path::new(&j_files[0].path)).unwrap();
+        let j = Journal {
+            version: 6,
+            database_dir: app::path_string(&settings2.database),
+            provider: "openai".into(),
+            rows: p2.rows,
+            files: j_files,
+            indices: p2.indices,
+            config_old: settings2.raw.clone(),
+            config_new: p2.config_new,
+            committed: false,
+            restored: false,
+        };
+        journal_write(&settings2.home, &j).unwrap();
+        assert!(recover_inner(&settings2, false).unwrap());
+        assert!(!recover_inner(&settings2, false).unwrap());
+        assert_eq!(fs::read(&a_zst_path).unwrap(), a_new_zst);
+
+        // Finally migrate A back to openai and verify original logical content matches.
+        migrate_inner(
+            &settings2,
+            &HashSet::from([id_a.into()]),
+            false,
+            "openai",
+            None,
+            &|_| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(read_zst(&a_zst_path), a_raw.as_bytes());
+        assert_eq!(read_zst(&b_zst_path), b_raw.as_bytes());
+        assert_ne!(a_orig_bytes.len(), 0);
+        assert_ne!(b_orig_bytes.len(), 0);
+
+        fs::remove_dir_all(&home).unwrap();
     }
 }

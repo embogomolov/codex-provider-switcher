@@ -968,7 +968,11 @@ impl Ui {
                 }
                 f.text("");
                 if self.visible.is_empty() {
-                    f.text("No matches");
+                    f.text(if self.data.is_none() {
+                        "Could not load conversations"
+                    } else {
+                        "No matches"
+                    });
                 }
                 f.lines.push((
                     format!(
@@ -1829,6 +1833,21 @@ mod tests {
         assert!(!ui.activate(Action::Change).unwrap());
         assert_eq!(ui.view, View::Conversations);
         assert!(ui.targets.is_empty());
+        let unloaded = Ui::new(Settings {
+            home: Default::default(),
+            database: Default::default(),
+            providers: vec!["openai".into()],
+            raw: vec![],
+            new_provider: None,
+            update_default: true,
+        })
+        .render(78, 24);
+        assert!(
+            unloaded
+                .lines
+                .iter()
+                .any(|(text, _)| text == "Could not load conversations")
+        );
         ui.selected.insert("conversation-0".into());
         let selected = ui.render(78, 24);
         assert!(

@@ -144,8 +144,9 @@ fn report(
         .map(|file| {
             Ok(json!({
                 "path":file.path,"thread_id":file.physical,"stamp":file.stamp,
-                "staged_bytes":if file.inplace {0} else if file.bounded {file.map(file.stamp.size)?.min(crate::transfer::BATCH)} else {file.map(file.stamp.size)?},
-                "bounded_transfer":file.bounded,"output_bytes":file.map(file.stamp.size)?,
+                "compressed":file.compressed,"logical_size":file.logical_size(),
+                "staged_bytes":file.estimated_staged_bytes()?,
+                "bounded_transfer":file.bounded,"output_bytes":file.output_logical_size()?,
                 "allocation":match platform::allocated_bytes(Path::new(&file.path)) { Ok(bytes)=>json!({"bytes":bytes}),Err(error)=>json!({"error":error.to_string()}) },
                 "inplace":file.inplace,"patch_count":file.patches.len(),
                 "patch_lengths":file.patches.iter().map(|p|json!({
